@@ -6,6 +6,7 @@ set -euo pipefail
 ARCH=$1
 cd "$(dirname "$0")/.."
 CMD=$(grep -m1 'install.sh | sh$' README.md)
+PRE=$(grep -m1 '^opkg .*install curl' README.md)
 OFF=$(grep -m1 'uninstall$' README.md)
 R=/tmp/router
 
@@ -30,6 +31,9 @@ fail() { echo "FAIL: $*"; router 'tail -30 /opt/var/log/awg-lite.*' || true; exi
 INIT=/opt/etc/init.d/S99awg-lite
 
 echo "== router: $(router 'uname -m'), $(router 'opkg print-architecture' | tr '\n' ' ')"
+router 'command -v curl' && fail "curl is expected to be missing"
+echo "== prerequisites: $PRE"
+router "$PRE" || fail prerequisites
 echo "== install: $CMD"
 router "$CMD" || fail install
 router "$INIT status" || fail status

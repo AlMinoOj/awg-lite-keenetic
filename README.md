@@ -17,10 +17,18 @@
 Зайдите на роутер по SSH под пользователем `root` (порт Entware обычно 222) и вставьте команду:
 
 ```sh
-command -v curl >/dev/null || { opkg update; opkg install curl ca-certificates; }; curl -fsSL https://raw.githubusercontent.com/AlMinoOj/awg-lite-keenetic/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/AlMinoOj/awg-lite-keenetic/main/install.sh | sh
 ```
 
 В конце появится адрес панели, обычно это `http://192.168.1.1:2223`. После перезагрузки роутера awg-lite запустится сам.
+
+Если роутер ответил `curl: not found`, сначала поставьте curl, а потом повторите команду:
+
+```sh
+opkg update && opkg install curl ca-certificates
+```
+
+Других пакетов не нужно.
 
 > Если вместо обычной командной строки вы видите `(config)>`, введите `exec sh` и повторите команду.
 
