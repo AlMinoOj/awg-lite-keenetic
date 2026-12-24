@@ -37,3 +37,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*.gz dist/SHA256SUMS dist/S99awg-lite dist/install.sh
+
+  install-test:
+    needs: build
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/install-test.yml

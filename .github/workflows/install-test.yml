@@ -1,0 +1,25 @@
+name: install test
+
+# The README command on a fresh Entware for every Keenetic architecture.
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [install.sh, packaging/**, tests/**, .github/workflows/install-test.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  entware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64-k3.10, mipselsf-k3.4, mipssf-k3.4]
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -q && sudo apt-get install -yq qemu-user-static binfmt-support
+      - run: sudo unshare -m bash tests/install-entware.sh ${{ matrix.arch }}
