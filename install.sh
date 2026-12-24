@@ -1,13 +1,13 @@
 #!/bin/sh
 # awg-lite installer for Keenetic + Entware (aarch64, mipsel, mips).
 #
-#   curl -fsSL https://raw.githubusercontent.com/AlMinoOj/awg-lite/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/AlMinoOj/awg-lite-keenetic/main/install.sh | sh
 #   ... | sh -s -- uninstall        remove (data in /opt/etc/awg-lite is kept)
 #   ... | VERSION=v0.1.4 sh         a specific release
 #
 # From an unpacked release archive "sh install.sh" installs offline.
 
-REPO=AlMinoOj/awg-lite
+REPO=AlMinoOj/awg-lite-keenetic
 BIN=/opt/bin/awg-lite
 INIT=/opt/etc/init.d/S99awg-lite
 DATA=/opt/etc/awg-lite
@@ -30,9 +30,17 @@ detect_arch() {
 	esac
 }
 
-fetch() { # url file
+fetch() { # url file; GitHub sometimes answers 404 for a moment, so try again
+	for try in 1 2 3; do
+		[ $try = 1 ] || sleep 3
+		fetch_once "$1" "$2" && return 0
+	done
+	return 1
+}
+
+fetch_once() {
 	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL --connect-timeout 15 --retry 2 -o "$2" "$1"
+		curl -fsSL --connect-timeout 15 -o "$2" "$1"
 	else
 		wget -q -O "$2" "$1"
 	fi
