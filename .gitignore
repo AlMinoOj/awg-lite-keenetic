@@ -1,0 +1,9 @@
+/dist/
+/backups/
+/awg-lite-*.tar.gz
+/awg-lite-*.sha256
+/.impeccable/
+
+# never commit: holds private keys
+state.json*
+*.conf

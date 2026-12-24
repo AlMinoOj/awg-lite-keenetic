@@ -1,0 +1,60 @@
+#!/bin/sh
+# awg-lite init script for Entware (Keenetic)
+
+BIN=/opt/bin/awg-lite
+DIR=/opt/etc/awg-lite
+LOG=/opt/var/log/awg-lite.log
+# stdout/stderr: only crash output lands here, the log itself is written and
+# rotated by awg-lite (size limits are in the panel settings)
+OUT=/opt/var/log/awg-lite.out
+PID=/opt/var/run/awg-lite.pid
+ARGS="-dir $DIR -log $LOG"
+
+ensure_tun() {
+	[ -c /dev/net/tun ] && return 0
+	modprobe tun 2>/dev/null || insmod "/lib/modules/$(uname -r)/tun.ko" 2>/dev/null
+	if [ ! -c /dev/net/tun ]; then
+		mkdir -p /dev/net
+		mknod /dev/net/tun c 10 200 2>/dev/null
+	fi
+	[ -c /dev/net/tun ] || { echo "awg-lite: /dev/net/tun недоступен"; return 1; }
+}
+
+is_running() {
+	# the pid file survives a reboot, so the pid may belong to another process
+	[ -f "$PID" ] && grep -q "$BIN" "/proc/$(cat "$PID")/cmdline" 2>/dev/null
+}
+
+start() {
+	if is_running; then echo "awg-lite уже запущен"; return 0; fi
+	ensure_tun || return 1
+	mkdir -p "$DIR" /opt/var/log /opt/var/run
+	# keep the crash output small (last ~32 KB)
+	if [ -f "$OUT" ] && [ "$(wc -c < "$OUT")" -gt 65536 ]; then
+		tail -c 32768 "$OUT" > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"
+	fi
+	# not every Entware has nohup: ignore SIGHUP ourselves
+	(trap '' HUP; export GOGC=50; exec "$BIN" $ARGS) < /dev/null >> "$OUT" 2>&1 &
+	echo $! > "$PID"
+	sleep 1
+	if is_running; then echo "awg-lite запущен"; else echo "awg-lite не запустился, см. $OUT и $LOG"; return 1; fi
+}
+
+stop() {
+	if ! is_running; then echo "awg-lite не запущен"; rm -f "$PID"; return 0; fi
+	kill "$(cat "$PID")" 2>/dev/null
+	i=0
+	while is_running && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
+	is_running && kill -9 "$(cat "$PID")" 2>/dev/null
+	rm -f "$PID"
+	echo "awg-lite остановлен"
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart) stop; start ;;
+	status) if is_running; then echo "awg-lite работает (pid $(cat "$PID"))"; else echo "awg-lite остановлен"; exit 1; fi ;;
+	log) tail -n 100 "$LOG" ;;
+	*) echo "Использование: $0 {start|stop|restart|status|log}"; exit 1 ;;
+esac
