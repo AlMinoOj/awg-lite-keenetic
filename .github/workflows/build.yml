@@ -27,11 +27,11 @@ jobs:
         if: github.ref_type != 'tag'
       - name: start each binary under qemu
         run: |
-          sudo apt-get update -q && sudo apt-get install -yq qemu-user-static
+          sudo apt-get update -q && sudo apt-get install -yq qemu-user-binfmt
           chmod +x dist/awg-lite-linux-*
-          qemu-aarch64-static dist/awg-lite-linux-arm64 -version
-          qemu-mipsel-static dist/awg-lite-linux-mipsle -version
-          qemu-mips-static dist/awg-lite-linux-mips -version
+          dist/awg-lite-linux-arm64 -version
+          dist/awg-lite-linux-mipsle -version
+          dist/awg-lite-linux-mips -version
       - name: release
         if: github.ref_type == 'tag'
         env:
