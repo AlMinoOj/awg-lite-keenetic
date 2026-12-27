@@ -92,8 +92,11 @@ input,select,textarea{caret-color:var(--acc)}
 .detail{min-height:0;overflow:auto;background:var(--bg)}
 .dhead{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:18px 24px 0}
 .dhead h1{margin:0;font-size:20px;font-weight:600;letter-spacing:-.01em;overflow-wrap:anywhere}
-.chips{display:flex;flex-wrap:wrap;gap:6px}
-.chip{font:12px var(--mono);color:var(--fg2);border:1px solid var(--seam);border-radius:4px;padding:1px 7px;background:var(--panel)}
+.meta{flex-basis:100%;order:1;display:flex;flex-wrap:wrap;align-items:center;gap:0 6px;margin-top:-4px;font-size:12.5px;color:var(--fg3);min-height:22px}
+.hid{min-width:112px;height:22px;padding:0 3px;border:0;border-radius:4px;background:none;color:var(--fg);font:13px var(--mono);text-align:left;cursor:pointer}
+.hid:hover{background:var(--hover)}
+.hid canvas{display:block;width:106px;height:20px}
+.hid.bad{color:var(--warn);font-family:var(--sans)}
 .pill{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600;border-radius:999px;padding:3px 10px 3px 9px;border:1px solid}
 .pill i{width:7px;height:7px;border-radius:50%;background:currentColor}
 .pill.up{color:var(--ok);background:var(--ok-soft);border-color:color-mix(in srgb,var(--ok) 35%,transparent)}
@@ -142,6 +145,12 @@ input,select,textarea{caret-color:var(--acc)}
 .chart{background:var(--panel);border:1px solid var(--seam);border-radius:var(--r);padding:12px 14px 8px}
 .chart .hd{display:flex;align-items:baseline;gap:12px;font-size:12px;color:var(--fg3)}
 .chart .hd b{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase}
+.seg{display:flex;gap:4px;align-self:center}
+.seg button{height:26px;padding:0 10px;border:1px solid transparent;border-radius:var(--r);background:none;color:var(--fg2);font:500 12.5px var(--sans);cursor:pointer}
+.seg button:hover{background:var(--hover)}
+.seg button[aria-pressed=true]{color:var(--fg);background:var(--raised);border-color:var(--seam2)}
+.speed{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding-top:14px;border-top:1px solid var(--seam)}
+.speed b{font-weight:600}.speed span{flex:1;min-width:180px;color:var(--fg2);font-size:13px}
 .chart .hd .lg{margin-left:auto;display:flex;gap:14px}
 .chart .hd .lg span{display:inline-flex;align-items:center;gap:6px}
 .chart .hd .lg i{width:12px;height:8px;border-radius:2px;display:inline-block}
@@ -246,7 +255,7 @@ dialog.wide{width:min(860px,calc(100vw - 24px))}
   .app{grid-template-columns:minmax(0,1fr);grid-template-rows:52px auto auto auto;height:auto;min-height:100vh}
   .top{gap:12px;padding:0 10px 0 14px}
   .brand{white-space:nowrap}.brand small{display:none}
-  .chart .hd{flex-wrap:wrap}.chart .hd>span:not(.lg){display:none}
+  .chart .hd{flex-wrap:wrap}.chart .hd>span:not(.lg):not(.seg){display:none}
   .dhead,.tabs,.dbody{padding-left:14px;padding-right:14px}
   .jobs table{display:block;overflow-x:auto;white-space:nowrap}
   .rail{border-right:0;border-bottom:1px solid var(--seam)}
@@ -452,12 +461,28 @@ function editPatch(base,now){
   return p;
 }
 
+// Bytes per second as people know them from their provider's tariff.
+function speedText(bytes){return mbpsText(bytes*8/1e6)}
+function mbpsText(v){
+  if(v<1)return Math.round(v*1000)+' Кбит/с';
+  return (v<10?v.toFixed(1).replace('.',','):Math.round(v))+' Мбит/с';
+}
+// The top of a chart: the next round number, in three steps.
+function chartTop(max){
+  max=Math.max(max,.03);
+  const p=10**Math.floor(Math.log10(max));
+  return [1.5,3,6,15].map(k=>k*p).find(v=>v>=max);
+}
+
 // request(method,url,body) talks to the router; remember(id) keeps the choice
-// of tunnel for the next visit.
-function createPanel(request,remember=()=>{},sel=null){
+// of tunnel for the next visit; session keeps the outside addresses the user
+// has asked for until the browser tab is closed.
+function createPanel(request,remember=()=>{},sel=null,session={load:()=>null,save:()=>{}}){
   const P={
     S:{tunnels:[],events:[],jobs:[],profiles:[],params:[],signatures:{},settings:{},limits:{},masks:[]},
-    sel,tab:'overview',bottomTab:'events',loaded:false,
+    sel,tab:'overview',chart:'traffic',bottomTab:'events',loaded:false,
+    exits:session.load()||{}, // by tunnel: {state:wait|shown|failed, text, via}
+    speeds:{},                // by tunnel: {text,busy}
     problem:'',  // why the data on the screen is old
     form:null,   // the open settings of a tunnel: {id,name,base,saving}
     cur:()=>P.S.tunnels.find(t=>t.id===P.sel),
@@ -495,12 +520,38 @@ function createPanel(request,remember=()=>{},sel=null){
     }catch(e){return about(withWarnings(e.message,e.warnings),'e')}
     finally{f.saving=false}
   };
+  // An address is good for the connection it was asked through.
+  P.exitOf=t=>{const e=P.exits[t.id];return e&&e.via===t.endpoint?e:{state:'hidden'}};
+  const keep=()=>session.save(Object.fromEntries(Object.entries(P.exits).filter(([,e])=>e.state==='shown')));
+  P.toggleExit=async(t,show)=>{
+    const now=P.exitOf(t).state;
+    if(now==='wait')return;
+    if(now==='shown'){delete P.exits[t.id];keep();show();return}
+    const e=P.exits[t.id]={state:'wait',via:t.endpoint};
+    show();
+    try{Object.assign(e,{state:'shown',text:(await request('POST',`/api/tunnels/${t.id}/ip`,{})).ip})}
+    catch(x){Object.assign(e,{state:'failed',text:x.message})}
+    keep();show();
+  };
+  P.testSpeed=async(t,show)=>{
+    if(P.speeds[t.id]&&P.speeds[t.id].busy)return;
+    const s=P.speeds[t.id]={busy:true,text:'Измеряю приём…'};
+    const measure=up=>request('POST',`/api/tunnels/${t.id}/speed`,{up}).then(r=>mbpsText(r.mbps));
+    show();
+    try{
+      const down=await measure(false);
+      s.text=`Приём ${down}, измеряю отдачу…`;show();
+      s.text=`Приём ${down}, `+await measure(true).then(v=>'отдача '+v,()=>'отдачу измерить не удалось');
+    }catch(e){s.text=e.message}
+    s.busy=false;show();
+  };
   return P;
 }
 </script>
 <script>
 const $=id=>document.getElementById(id);
-const P=createPanel(api,id=>localStorage.setItem('awg.sel',id),localStorage.getItem('awg.sel'));
+const P=createPanel(api,id=>localStorage.setItem('awg.sel',id),localStorage.getItem('awg.sel'),{
+  load:()=>JSON.parse(sessionStorage.getItem('awg.exits')||'null'),save:v=>sessionStorage.setItem('awg.exits',JSON.stringify(v))});
 
 /* theme */
 function applyTheme(t){document.documentElement.dataset.theme=t;$('themeBtn').querySelector('use').setAttribute('href',t==='light'?'#i-moon':'#i-sun')}
@@ -593,25 +644,47 @@ function renderDetail(){
   if(P.tab==='settings'&&P.formOpen(t.id)){renderHead(t);return}
   if(P.tab==='settings'){D.innerHTML=headHTML(t)+'<div class="dbody" id="dbody"></div>';D._h=null;renderEdit(t);return}
   setHTML(D,headHTML(t)+`<div class="dbody" id="dbody">${overviewHTML(t)}</div>`);
+  drawDots(0);
   drawChart(t);
 }
 function headHTML(t){
-  const chips=[t.iface,t.kind==='warp'?'WARP':'импорт','AWG '+(t.version||'?')];
-  if(t.warp)chips.push(t.warp.profile);
-  if(t.warp&&t.warp.mask_mode)chips.push(maskBy(t.warp.mask_mode).name);
-  if(t.ndm)chips.push('Keenetic: '+t.ndm);
+  const kind=t.kind==='warp'?'WARP':'импорт',more=['AWG '+(t.version||'?')];
+  if(t.warp&&t.warp.mask_mode)more.push('маска '+maskBy(t.warp.mask_mode).name);
+  if(t.ndm)more.push('в Keenetic '+t.ndm);
+  const about=[t.iface,kind,t.warp&&!imported(t)?t.warp.profile:'AWG '+(t.version||'?')].join(' · ');
   return `<div id="dhead"><div class="dhead">
     <h1>${esc(t.name)}</h1>
     <span class="pill ${esc(t.status)}"><i></i>${esc(statusOf(t).ru)}</span>
-    <span class="chips">${chips.map(c=>`<span class="chip">${esc(c)}</span>`).join('')}</span>
     <label class="switch"><input type="checkbox" data-k="enable" ${t.enabled?'checked':''} onchange="toggle('${t.id}',this.checked)">${t.enabled?'Включён':'Выключен'}</label>
+    <div class="meta"><span title="${esc(more.join(', '))}">${esc(about)}</span>${t.enabled?`<span>·</span><span>Внешний IP:</span>${exitHTML(t)}`:''}</div>
   </div>
   <div class="tabs" role="tablist">
     <button class="tab" role="tab" data-k="t-ov" aria-selected="${P.tab==='overview'}" onclick="setTab('overview')">Обзор</button>
     <button class="tab" role="tab" data-k="t-set" aria-selected="${P.tab==='settings'}" onclick="setTab('settings')">Настройки</button>
   </div></div>`;
 }
-function renderHead(t){const h=$('dhead'),html=headHTML(t);if(h&&h._h!==html){const n=document.createElement('div');n.innerHTML=html;const nh=n.firstElementChild;nh._h=html;h.replaceWith(nh)}}
+function exitHTML(t){
+  const e=P.exitOf(t),text={shown:e.text,failed:'не удалось узнать'}[e.state];
+  const label={hidden:'Показать внешний IP',wait:'Узнаю внешний IP',shown:'Скрыть внешний IP '+e.text,failed:'Не удалось узнать внешний IP, повторить'}[e.state];
+  return `<button class="hid ${e.state==='failed'?'bad':''}" data-k="exit" aria-label="${esc(label)}" title="${esc(e.state==='failed'?e.text:label)}" onclick="showExit()">${text?esc(text):'<canvas id="dots" width="212" height="40"></canvas>'}</button>`;
+}
+const showExit=()=>P.toggleExit(P.cur(),()=>{renderDetail();drawDots(0)});
+
+/* the dots that hide the address, like hidden text in Telegram */
+const dots=Array.from({length:210},()=>({x:Math.random()*212,y:Math.random()*40,a:Math.random()*6.3,v:.3+Math.random()*.5,f:Math.random()*6.3}));
+const still=matchMedia('(prefers-reduced-motion: reduce)');
+function drawDots(time){
+  const c=$('dots');if(!c)return;
+  const x=c.getContext('2d'),t=P.cur(),fast=t&&P.exitOf(t).state==='wait'?3:1;
+  x.clearRect(0,0,c.width,c.height);x.fillStyle=getComputedStyle(c).color;
+  for(const d of dots){
+    if(time){d.x=(d.x+Math.cos(d.a)*d.v*fast+212)%212;d.y=(d.y+Math.sin(d.a)*d.v*fast+40)%40}
+    x.globalAlpha=time?.3+.6*Math.abs(Math.sin(d.f+time/500)):.7;x.fillRect(d.x,d.y,2.4,2.4);
+  }
+}
+setInterval(()=>{if(!document.hidden&&!still.matches)drawDots(performance.now())},60);
+
+function renderHead(t){const h=$('dhead'),html=headHTML(t);if(h&&h._h!==html){const n=document.createElement('div');n.innerHTML=html;const nh=n.firstElementChild;nh._h=html;h.replaceWith(nh);drawDots(0)}}
 function setTab(x){P.setTab(x);renderDetail()}
 function overviewHTML(t){
   const p=peer(t),s=last(t),down=t.status==='down';
@@ -632,8 +705,8 @@ function overviewHTML(t){
     <div class="cell"><div class="k">Рукопожатие</div><div class="v ${hsCls}">${down?'—':hsAge==null?'нет':ago(p.last_handshake)}</div><div class="n">${hsAge==null?'':'назад'}</div></div>
   </div>
   <div class="chart">
-    <div class="hd"><b>RTT, мс</b><span>${(t.samples||[]).length?'последние '+dur((t.samples.length)*(P.S.settings.interval_sec)):''}</span>
-      <span class="lg"><span><i style="background:var(--acc)"></i>RTT</span><span><i style="background:var(--warn-soft);border:1px solid var(--warn-fill)"></i>плохая проверка</span></span></div>
+    <div class="hd"><span class="seg"><button data-k="c-tr" aria-pressed="${P.chart==='traffic'}" onclick="setChart('traffic')">Трафик</button><button data-k="c-rtt" aria-pressed="${P.chart==='rtt'}" onclick="setChart('rtt')">RTT</button></span>
+      ${P.chart==='traffic'?trafficLegend(t):`<span class="lg"><span><i style="background:var(--acc)"></i>RTT, мс</span><span><i style="background:var(--warn-soft);border:1px solid var(--warn-fill)"></i>плохая проверка</span></span>`}</div>
     <div class="plot" id="plot"></div>
   </div>
   <div class="actions">
@@ -652,8 +725,30 @@ function overviewHTML(t){
 }
 
 /* chart */
+function setChart(x){P.chart=x;renderDetail()}
+function trafficLegend(t){
+  const p=t.status!=='down'&&(t.traffic||[]).slice(-1)[0];
+  return `<span class="lg"><span style="color:var(--acc)">↓ ${p?speedText(p[1]):'—'}</span><span style="color:var(--ok)">↑ ${p?speedText(p[2]):'—'}</span></span>`;
+}
+function drawTraffic(el,t){
+  const all=t.traffic||[];
+  if(all.length<2){setHTML(el,`<div class="empty">${t.status==='down'?'Туннель выключен':'Данные появятся через несколько секунд'}</div>`);return}
+  const W=el.clientWidth||600,H=el.clientHeight||180,L=40,R=8,T=8,B=20,span=600;
+  const end=all[all.length-1][0],pts=all.filter(p=>p[0]>=end-span).map(p=>[p[0],p[1]*8/1e6,p[2]*8/1e6]);
+  const top=chartTop(Math.max(...pts.map(p=>Math.max(p[1],p[2])))),x=s=>L+(s-end+span)/span*(W-L-R),y=v=>T+(1-v/top)*(H-T-B);
+  let g='';
+  for(let i=0;i<=3;i++){const v=top*i/3;g+=`<line x1="${L}" x2="${W-R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--seam)" ${i?'stroke-dasharray="2 4"':''}/><text x="${L-8}" y="${y(v)+4}" text-anchor="end">${+v.toPrecision(2)}</text>`}
+  const clock=s=>esc(hhmm(s*1000).slice(0,5));
+  g+=`<text x="${L}" y="${H-4}">${clock(end-span)}</text><text x="${W-R}" y="${H-4}" text-anchor="end">${clock(end)}</text><text x="${L+6}" y="${T+10}">Мбит/с</text>`;
+  // the tunnel was off where points are missing
+  const parts=[];for(const p of pts){const c=parts[parts.length-1];if(c&&p[0]-c[c.length-1][0]<20)c.push(p);else parts.push([p])}
+  const line=(c,k)=>c.map(p=>`${x(p[0]).toFixed(1)},${y(p[k]).toFixed(1)}`).join(' ');
+  const draw=parts.filter(c=>c.length>1).map(c=>`<polygon points="${x(c[0][0]).toFixed(1)},${y(0)} ${line(c,1)} ${x(c[c.length-1][0]).toFixed(1)},${y(0)}" fill="var(--acc-soft)"/><polyline points="${line(c,1)}" fill="none" stroke="var(--acc)" stroke-width="1.75" stroke-linejoin="round"/><polyline points="${line(c,2)}" fill="none" stroke="var(--ok)" stroke-width="1.75" stroke-linejoin="round"/>`).join('');
+  setHTML(el,`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="График трафика за 10 минут"><g class="axis">${g}</g>${draw}</svg>`);
+}
 function drawChart(t){
   const el=$('plot');if(!el)return;
+  if(P.chart==='traffic'){drawTraffic(el,t);return}
   const sm=(t.samples||[]);
   if(sm.length<2){setHTML(el,`<div class="empty">${t.status==='down'?'Туннель выключен':'Данные появятся после первых проверок'}</div>`);return}
   const W=el.clientWidth||600,H=el.clientHeight||180,L=40,R=8,T=8,B=20;
@@ -716,7 +811,9 @@ function renderEdit(t){
     <label class="f">Заменить конфиг (.conf или vpn://); пустое поле — не менять<textarea id="eConf"></textarea></label>`}
     <div id="eMsg" class="msg"></div>
     <div class="foot"><button class="btn ghost" onclick="setTab('overview')">Отмена</button><button class="btn pri" onclick="doEdit()">Сохранить и применить</button></div>
+    <div class="speed"><b>Тест скорости</b><span id="speedOut" aria-live="polite"></span><button class="btn" id="speedBtn" onclick="doSpeed()">Измерить</button></div>
   </div>`;
+  showSpeed(t.id);
   $('eName').value=t.name;$('eMTU').value=t.mtu||0;$('eMon').checked=t.monitor;$('eHeal').checked=t.auto_heal;
   if($('eDNS')){$('eDNS').value=(t.dns||[]).join(', ');$('eDNS').placeholder=(t.dns_default||[]).join(', ')||'нет'}
   if(t.warp){
@@ -742,6 +839,12 @@ function editValues(){
   if($('eConf')&&$('eConf').value.trim())v.config=$('eConf').value;
   return v;
 }
+function showSpeed(id){
+  if(!P.formOpen(id)&&P.form||!$('speedOut'))return; // another tunnel is on the screen
+  const s=P.speeds[id]||{};
+  $('speedOut').textContent=s.text||'';$('speedBtn').classList.toggle('busy',!!s.busy);
+}
+const doSpeed=()=>{const t=P.cur();P.testSpeed(t,()=>showSpeed(t.id))};
 async function doEdit(){
   setMsg($('eMsg'),'Сохраняю…');
   const r=await P.save(editValues());

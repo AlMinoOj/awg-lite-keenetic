@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"awg-lite/internal/health"
 	"awg-lite/internal/keenetic"
 	"awg-lite/internal/store"
+	"awg-lite/internal/warp"
 )
 
 // device is a running tunnel as its runner sees it: *engine.Device, or a
@@ -38,9 +40,17 @@ type network struct {
 	resolve  func(ctx context.Context, cfg *awgconf.Config) (map[int]string, error)
 	setAddrs func(iface string, addrs []netip.Prefix) error
 	exists   func(iface string) bool
+	// online asks whether the provider's connection works, for sockets with
+	// this fwmark; route is the interface of the default route, "" if none.
+	online func(ctx context.Context, fwmark uint32) bool
+	route  func() (string, error)
+	// exitIP and speed use the internet through a tunnel's interface.
+	exitIP func(ctx context.Context, iface string) (string, error)
+	speed  func(ctx context.Context, iface string, up bool) (mbps float64, err error)
 }
 
-var routerNetwork = network{open: openKernel, resolve: engine.ResolveEndpoints, setAddrs: engine.SetAddrs, exists: engine.InterfaceExists}
+var routerNetwork = network{open: openKernel, resolve: engine.ResolveEndpoints, setAddrs: engine.SetAddrs, exists: engine.InterfaceExists,
+	online: engine.Online, route: engine.DefaultRoute, exitIP: warp.ExitIP, speed: warp.Speed}
 
 func openKernel(iface string, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string) (device, error) {
 	tdev, err := engine.CreateKernelTun(iface, mtuOf(cfg), addrsOf(cfg))
@@ -56,15 +66,18 @@ func openKernel(iface string, cfg *awgconf.Config, fwmark uint32, endpoints map[
 
 // timing holds the waits that tests shorten.
 type timing struct {
-	grace time.Duration   // for the first handshake before ports are tried
-	port  time.Duration   // for a handshake from a new local port
-	retry []time.Duration // pauses between start attempts; the last one repeats
+	grace    time.Duration   // for the first handshake before ports are tried
+	port     time.Duration   // for a handshake from a new local port
+	retry    []time.Duration // pauses between start attempts; the last one repeats
+	askAgain time.Duration   // before the internet is checked again
+	traffic  time.Duration   // between points of the traffic chart
 }
 
 var defaultTiming = timing{
-	grace: 6 * time.Second,
-	port:  6 * time.Second,
-	retry: []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute},
+	grace:    6 * time.Second,
+	port:     6 * time.Second,
+	retry:    []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute},
+	askAgain: askAgain, traffic: trafficStep,
 }
 
 // runner owns one tunnel: its device, its status and everything that happens
@@ -80,10 +93,12 @@ type runner struct {
 	// getting op.
 	op sync.Mutex
 
-	mu     sync.Mutex // guards the fields below and those of the session
-	cur    *session   // nil: stopped
-	cut    func()     // ends the wait of the command that holds op, see takeOver
-	urgent int        // commands in takeOver
+	mu      sync.Mutex // guards the fields below and those of the session
+	cur     *session   // nil: stopped
+	cut     func()     // ends the wait of the command that holds op, see takeOver
+	urgent  int        // commands in takeOver
+	paused  int        // reasons not to check the tunnel now
+	traffic []TrafficPoint
 }
 
 // session is one run of a tunnel, from a start to the next stop.
@@ -100,7 +115,8 @@ type session struct {
 	stage  string // of the current healing
 	health health.Health
 	work   *work
-	edits  int // how many times the connection was replaced
+	edits  int  // how many times the connection was replaced
+	waits  bool // healing is put off until the internet is back
 
 	// guarded by op
 	stale      bool // the device refused the stored config
@@ -326,6 +342,7 @@ func (r *runner) Heal() error {
 func (r *runner) fill(v *TunnelView) {
 	r.mu.Lock()
 	s := r.cur
+	v.Traffic = slices.Clone(r.traffic)
 	if s == nil {
 		r.mu.Unlock()
 		if v.Enabled {
@@ -407,6 +424,7 @@ func (r *runner) start(attempt int) error {
 	r.setSession(s)
 	m.logf(t.Name, "info", "поднят интерфейс %s (%s, AWG %s)", t.Iface, endpointOf(cfg), cfg.Version())
 	go r.watch(s)
+	go r.countTraffic(s)
 	return nil
 }
 

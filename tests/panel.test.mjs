@@ -9,7 +9,7 @@ const page = readFileSync(new URL('../internal/web/index.html', import.meta.url)
 const model = page.match(/<script id="model">([\s\S]*?)<\/script>/)[1];
 const view = page.match(/<script>([\s\S]*?)<\/script>/)[1];
 const names = [...model.matchAll(/^(?:async )?(?:function|const) (\w+)/gm)].map(m => m[1]);
-const {createPanel, hostOf, STATUS, SETTINGS, FIELD, within, percent, progress, worstOf, byUrgency} =
+const {createPanel, hostOf, speedText, chartTop, STATUS, SETTINGS, FIELD, within, percent, progress, worstOf, byUrgency} =
   new Function(`${model}\nreturn {${names}}`)();
 
 const tunnel = (id, status = 'up') => ({id, name: 'T' + id, status, iface: 'awg' + id});
@@ -152,4 +152,64 @@ test('the progress of a search', () => {
   assert.equal(progress(undefined), '');
   assert.equal(percent({done: 28, total: 112, good: 1}), 25);
   assert.equal(progress({done: 28, total: 112, good: 1}), '28/112, рабочих 1');
+});
+
+test('the outside address is asked for, hidden again, and forgotten', async () => {
+  const {calls, request} = router({tunnels: [{...tunnel('1'), endpoint: 'a:1'}]});
+  let kept = null, shows = 0;
+  const session = {load: () => kept, save: v => { kept = structuredClone(v); }}, show = () => shows++;
+  let P = createPanel(request, () => {}, null, session);
+  await P.refresh();
+  assert.equal(P.exitOf(P.cur()).state, 'hidden');
+  let done = P.toggleExit(P.cur(), show);
+  assert.equal(P.exitOf(P.cur()).state, 'wait');
+  await P.toggleExit(P.cur(), show);
+  assert.equal(calls.length, 1, 'one question at a time');
+  assert.equal(calls[0].url, '/api/tunnels/1/ip');
+  calls[0].resolve({ip: '198.51.100.7'});
+  await done;
+  assert.deepEqual([P.exitOf(P.cur()).text, shows], ['198.51.100.7', 2]);
+  P = createPanel(request, () => {}, null, session); // the page was reloaded
+  await P.refresh();
+  assert.equal(P.exitOf(P.cur()).text, '198.51.100.7');
+  assert.equal(P.exitOf({...P.cur(), endpoint: 'b:1'}).state, 'hidden', 'another connection, another address');
+  await P.toggleExit(P.cur(), show);
+  assert.equal(P.exitOf(P.cur()).state, 'hidden');
+  assert.deepEqual(kept, {});
+  done = P.toggleExit(P.cur(), show);
+  calls[1].reject(new Error('туннель не отвечает'));
+  await done;
+  assert.deepEqual([P.exitOf(P.cur()).state, P.exitOf(P.cur()).text, kept], ['failed', 'туннель не отвечает', {}]);
+});
+
+test('a speed test goes down, then up', async () => {
+  const {calls, request} = router({tunnels: [tunnel('1')]});
+  const P = createPanel(request), texts = [];
+  await P.refresh();
+  const run = () => P.testSpeed(P.cur(), () => texts.push(P.speeds['1'].text));
+  const step = () => new Promise(r => setTimeout(r));
+  let done = run();
+  await run();
+  assert.equal(calls.length, 1, 'one test at a time');
+  calls[0].resolve({mbps: 87.4});
+  await step();
+  assert.deepEqual(calls.map(c => c.body), [{up: false}, {up: true}]);
+  calls[1].resolve({mbps: 4.12});
+  await done;
+  assert.deepEqual(texts, ['Измеряю приём…', 'Приём 87 Мбит/с, измеряю отдачу…', 'Приём 87 Мбит/с, отдача 4,1 Мбит/с']);
+  done = run();
+  calls[2].resolve({mbps: 0.5});
+  await step();
+  calls[3].reject(new Error('x'));
+  await done;
+  assert.equal(P.speeds['1'].text, 'Приём 500 Кбит/с, отдачу измерить не удалось');
+  done = run();
+  calls[4].reject(new Error('туннель не запущен'));
+  await done;
+  assert.deepEqual(P.speeds['1'], {busy: false, text: 'туннель не запущен'});
+});
+
+test('speeds and the top of the chart', () => {
+  assert.deepEqual([0, 1000, 125000, 4_250_000].map(speedText), ['0 Кбит/с', '8 Кбит/с', '1,0 Мбит/с', '34 Мбит/с']);
+  for (const [max, top] of [[0, 0.03], [0.4, 0.6], [2, 3], [34, 60], [61, 150], [150, 150]]) assert.ok(Math.abs(chartTop(max) - top) < 1e-9, `${max}: ${chartTop(max)}`);
 });

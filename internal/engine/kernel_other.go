@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"syscall"
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
@@ -30,3 +31,8 @@ func PingVia(ctx context.Context, ifname string, src, dst netip.Addr, count int,
 func SetAddrs(name string, addrs []netip.Prefix) error { return errNotLinux }
 
 func setMark(c *net.UDPConn, mark uint32) error { return nil }
+
+func markControl(uint32) func(network, address string, c syscall.RawConn) error { return nil }
+
+// DefaultRoute is only available on Linux.
+func DefaultRoute() (string, error) { return "", errNotLinux }

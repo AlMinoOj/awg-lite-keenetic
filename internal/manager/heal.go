@@ -123,7 +123,7 @@ func (r *runner) check(s *session, set store.Settings) {
 	}
 	idle, edits := true, 0
 	r.with(s, func() {
-		idle, edits = s.work == nil, s.edits
+		idle, edits = s.work == nil && r.paused == 0, s.edits
 		if idle && !t.Monitor {
 			s.status, s.err = connecting, "" // not judged any more, see fill
 		}
@@ -144,7 +144,7 @@ func (r *runner) check(s *session, set store.Settings) {
 
 	var v health.Verdict
 	r.with(s, func() {
-		if s.work != nil || s.edits != edits { // this is about the previous connection
+		if s.work != nil || s.edits != edits || r.paused > 0 { // this is about something else
 			return
 		}
 		v = s.health.Observe(m, limitsOf(set))
@@ -154,17 +154,75 @@ func (r *runner) check(s *session, set store.Settings) {
 				s.err = "" // the advice about slow connections no longer applies
 			}
 		} else {
-			s.status, s.err = "up", ""
+			s.status, s.err, s.waits = "up", "", false // it came back by itself
 		}
 	})
 	if v.Degraded {
 		r.m.logf(t.Name, "warn", "деградация: %s", v.Reason)
 	}
+	if !v.Bad {
+		r.m.learnOnline(s.ctx)
+	}
 	if v.HealDue && t.AutoHeal {
-		if w := r.begin(s, true); w != nil {
-			r.heal(s, w, v.Reason)
+		r.treat(s, t, v.Reason)
+	}
+}
+
+// treat decides what to do about a broken tunnel. While the provider is down
+// there is nothing to do. When it is back, the tunnel is first started again
+// as it is, and only if that does not help, healed.
+func (r *runner) treat(s *session, t *store.Tunnel, reason string) {
+	down, waited := r.m.offline(s.ctx), false
+	r.with(s, func() { waited, s.waits = s.waits, down })
+	switch {
+	case down:
+		if !waited {
+			r.m.logf(t.Name, "info", "ожидание сети")
+		}
+		return
+	case waited && r.resume(s, t):
+		return
+	}
+	if w := r.begin(s, true); w != nil {
+		r.heal(s, w, reason)
+	}
+}
+
+// resume connects the tunnel anew without changing anything. It returns true
+// if nothing more has to be done: it works, or it was edited or stopped.
+func (r *runner) resume(s *session, t *store.Tunnel) bool {
+	w := r.begin(s, false)
+	if w == nil {
+		return true
+	}
+	defer w.cancel()
+	r.during(s, w, func() { s.status, s.err = connecting, "" })
+	works := false
+	if cfg, err := EffectiveConfig(t); err == nil {
+		eps, err := r.m.net.resolve(w.ctx, cfg)
+		if err != nil {
+			eps = currentEndpoints(s.dev, cfg)
+		}
+		since := time.Now()
+		if r.redial(s, w, cfg, eps, false) == nil && waitHandshake(w.ctx, s.dev, since, r.m.time.grace) {
+			set := r.m.st.Settings()
+			if path, err := pathOf(t, set); err == nil {
+				works = r.m.probe.Try(w.ctx, path, limitsOf(set)).Works
+			}
 		}
 	}
+	over := w.ctx.Err() != nil
+	r.during(s, w, func() {
+		s.work = nil
+		s.status = "degraded"
+		if works {
+			s.status = "up"
+		}
+	})
+	if works {
+		r.m.logf(t.Name, "info", "сеть появилась, туннель подключён")
+	}
+	return works || over
 }
 
 // handshakeAge returns how long ago the last handshake was, or, if there was

@@ -38,8 +38,12 @@ type world struct {
 	rtt       time.Duration   // of a ping
 	present   map[string]bool // devices made by others
 	addrErr   error
-	noDNS     bool   // server.* cannot be looked up
-	slowDNS   string // endpoints that begin like this take a minute to look up
+	noDNS     bool // server.* cannot be looked up
+	noWAN     bool // the provider is down
+	wanAsked  int
+	gateway   string        // interface of the default route
+	measuring chan struct{} // if set, a speed test lasts until it is closed
+	slowDNS   string        // endpoints that begin like this take a minute to look up
 }
 
 type fakeDev struct {
@@ -50,6 +54,7 @@ type fakeDev struct {
 	applies int
 	hs      time.Time
 	addrs   []netip.Prefix
+	rx, tx  uint64
 }
 
 func (w *world) open(iface string, cfg *awgconf.Config, _ uint32, eps map[int]string) (device, error) {
@@ -111,6 +116,36 @@ func (w *world) resolve(ctx context.Context, cfg *awgconf.Config) (map[int]strin
 	return eps, nil
 }
 
+func (w *world) online(context.Context, uint32) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.wanAsked++
+	return !w.noWAN
+}
+
+func (w *world) exitIP(_ context.Context, iface string) (string, error) {
+	if d := w.dev(iface); d.w == nil || !w.passes(d.cfg, d.port) {
+		return "", errors.New("no answer")
+	}
+	return "198.51.100.7", nil
+}
+
+func (w *world) speed(ctx context.Context, iface string, up bool) (float64, error) {
+	w.mu.Lock()
+	wait := w.measuring
+	w.mu.Unlock()
+	if wait != nil {
+		<-wait
+	}
+	return 42, ctx.Err()
+}
+
+func (w *world) route() (string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.gateway, nil
+}
+
 func (w *world) exists(iface string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -144,7 +179,7 @@ func (d *fakeDev) LastHandshake() time.Time {
 func (d *fakeDev) Stats() ([]engine.PeerStats, error) {
 	d.w.mu.Lock()
 	defer d.w.mu.Unlock()
-	return []engine.PeerStats{{PublicKey: d.cfg.Peers[0].PublicKey, Endpoint: epOld}}, nil
+	return []engine.PeerStats{{PublicKey: d.cfg.Peers[0].PublicKey, Endpoint: epOld, RxBytes: d.rx, TxBytes: d.tx}}, nil
 }
 
 func (d *fakeDev) Apply(cfg *awgconf.Config, _ uint32, eps map[int]string) error {
@@ -245,15 +280,15 @@ func newWorld(t *testing.T) (*Manager, *world) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := &world{state: state, devs: map[string]*fakeDev{}, passes: always, rtt: 20 * time.Millisecond}
+	w := &world{state: state, devs: map[string]*fakeDev{}, passes: always, gateway: "ppp0", rtt: 20 * time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := newManager(ctx, st)
-	m.net = network{open: w.open, resolve: w.resolve, exists: w.exists, setAddrs: w.setAddrs}
+	m.net = network{open: w.open, resolve: w.resolve, exists: w.exists, setAddrs: w.setAddrs, online: w.online, route: w.route, exitIP: w.exitIP, speed: w.speed}
 	m.probe = health.Prober{Ping: w.ping, Lookup: engine.LookupIPv4, Hold: time.Millisecond}
 	m.find = &warp.Finder{Scan: w.scan, Register: func(context.Context, warp.APIOptions, func(string, ...any)) (*warp.Account, error) {
 		return &warp.Account{ID: "acc", PrivateKey: testKey(t), PeerKey: warp.PeerPublicKey, AddrV4: "172.16.0.2"}, nil
 	}}
-	m.time = timing{grace: 20 * time.Millisecond, port: 5 * time.Millisecond, retry: []time.Duration{10 * time.Millisecond}}
+	m.time = timing{grace: 20 * time.Millisecond, port: 5 * time.Millisecond, retry: []time.Duration{10 * time.Millisecond}, traffic: 10 * time.Millisecond}
 	_ = st.Update(func(s *store.State) error {
 		s.Settings.IntervalSec, s.Settings.CooldownSec = 0, 0 // check without pauses
 		return nil

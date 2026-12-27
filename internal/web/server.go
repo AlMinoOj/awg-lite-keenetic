@@ -40,6 +40,8 @@ func Handler(m *manager.Manager, a *access.Access) http.Handler {
 	mux.HandleFunc("POST /api/tunnels/{id}/enable", s.enable)
 	mux.HandleFunc("POST /api/tunnels/{id}/heal", s.heal)
 	mux.HandleFunc("POST /api/tunnels/{id}/restart", s.restart)
+	mux.HandleFunc("POST /api/tunnels/{id}/ip", s.exitIP)
+	mux.HandleFunc("POST /api/tunnels/{id}/speed", s.speed)
 	mux.HandleFunc("PATCH /api/tunnels/{id}", s.update)
 	mux.HandleFunc("DELETE /api/tunnels/{id}", s.del)
 	mux.HandleFunc("GET /api/tunnels/{id}/conf", s.conf)
@@ -172,6 +174,29 @@ func (s *srv) restart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *srv) exitIP(w http.ResponseWriter, r *http.Request) {
+	ip, err := s.m.ExitIP(r.Context(), r.PathValue("id"))
+	if err != nil {
+		fail(w, err, nil)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ip": ip})
+}
+
+func (s *srv) speed(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Up bool }
+	if err := readJSON(r, &req); err != nil {
+		fail(w, err, nil)
+		return
+	}
+	mbps, err := s.m.Speed(r.Context(), r.PathValue("id"), req.Up)
+	if err != nil {
+		fail(w, err, nil)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"mbps": mbps})
 }
 
 func (s *srv) update(w http.ResponseWriter, r *http.Request) {

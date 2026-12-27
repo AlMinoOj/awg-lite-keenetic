@@ -463,3 +463,162 @@ func TestDiagnose(t *testing.T) {
 		t.Fatal("the diagnosis made a tunnel")
 	}
 }
+
+func offlineWorld(t *testing.T) (*Manager, *world) {
+	m, w := newWorld(t)
+	started(t, m)
+	eventually(t, m, "the check is known to work", func() bool { m.wan.mu.Lock(); defer m.wan.mu.Unlock(); return m.wan.seen })
+	w.set(func() { w.noWAN = true; w.passes = func(*awgconf.Config, int) bool { return false } })
+	eventually(t, m, "waiting", func() bool { return logged(m, "ожидание сети") == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if v := view(m); v.Status != "degraded" || v.Error != "" || logged(m, "самолечение") != 0 || logged(m, "ожидание сети") != 1 || stored(t, m).Warp.Endpoint != epOld {
+		t.Fatalf("status %q, error %q\n%v", v.Status, v.Error, messages(m))
+	}
+	return m, w
+}
+
+// Without the provider every endpoint is dead. Looking for another one would
+// only waste accounts, and end with a worse one than before.
+func TestStartedAsItIsAfterOutage(t *testing.T) {
+	m, w := offlineWorld(t)
+	before, port := w.dev("awg0").applies, w.dev("awg0").port
+	w.set(func() {
+		w.noWAN = false
+		// the old session is lost; only a new connection gets through
+		w.passes = func(*awgconf.Config, int) bool { return w.devs["awg0"].applies > before }
+	})
+	eventually(t, m, "it works again", func() bool { return view(m).Status == "up" })
+	time.Sleep(20 * time.Millisecond)
+	if logged(m, "туннель подключён") != 1 {
+		t.Fatalf("%v", messages(m))
+	}
+	if d := w.dev("awg0"); d.port != port || stored(t, m).Warp.Endpoint != epOld || logged(m, "самолечение") != 0 {
+		t.Fatalf("changed although it was not necessary: %v", messages(m))
+	}
+}
+
+func TestHealedIfStartingIsNotEnough(t *testing.T) {
+	m, w := offlineWorld(t)
+	before := w.dev("awg0").applies
+	w.set(func() { w.noWAN = false; w.passes = only(epNew) }) // the provider is back, the old endpoint is not
+	eventually(t, m, "a replacement", func() bool { return stored(t, m).Warp.Endpoint == epNew && view(m).Status == "up" })
+	if logged(m, "самолечение: ") != 1 || logged(m, "туннель подключён") != 0 || w.dev("awg0").applies <= before+1 {
+		t.Fatalf("%v", messages(m))
+	}
+}
+
+func TestSpeedTestIsNotAFault(t *testing.T) {
+	m, w := newWorld(t)
+	started(t, m)
+	eventually(t, m, "checks", func() bool { return len(view(m).Samples) > 3 })
+	if v, err := m.Speed(m.ctx, "t1", false); err != nil || v != 42 {
+		t.Fatal(v, err)
+	}
+	done, stop := make(chan error), make(chan struct{})
+	w.set(func() { w.measuring = stop; w.rtt = 5 * time.Second })
+	r, _ := m.runner("t1")
+	go func() { _, err := m.Speed(m.ctx, "t1", true); done <- err }()
+	eventually(t, m, "the test runs", func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.paused == 1 })
+	if _, err := m.Speed(m.ctx, "t1", true); err == nil {
+		t.Error("two tests at once")
+	}
+	time.Sleep(30 * time.Millisecond)
+	n := len(view(m).Samples)
+	time.Sleep(30 * time.Millisecond)
+	if v := view(m); len(v.Samples) != n || logged(m, "деградация") != 0 {
+		t.Errorf("judged during the test: %v", messages(m))
+	}
+	w.set(func() { w.rtt = 20 * time.Millisecond })
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, m, "checks go on", func() bool { return len(view(m).Samples) != n })
+	if err := m.SetEnabled("t1", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Speed(m.ctx, "t1", false); err == nil {
+		t.Error("measured a tunnel that is off")
+	}
+}
+
+func TestExitIP(t *testing.T) {
+	m, _ := newWorld(t)
+	putWarp(t, m, true)
+	if _, err := m.ExitIP(m.ctx, "t1"); err == nil {
+		t.Error("the tunnel is not running")
+	}
+	if err := m.Start("t1"); err != nil {
+		t.Fatal(err)
+	}
+	if ip, err := m.ExitIP(m.ctx, "t1"); err != nil || ip != "198.51.100.7" {
+		t.Fatal(ip, err)
+	}
+	for _, s := range messages(m) {
+		if strings.Contains(s, "198.51") {
+			t.Errorf("logged: %s", s)
+		}
+	}
+}
+
+func TestTraffic(t *testing.T) {
+	m, w := newWorld(t)
+	tun := putWarp(t, m, true)
+	tun.Monitor = false // the chart does not depend on it
+	if err := m.st.PutTunnel(tun); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start("t1"); err != nil {
+		t.Fatal(err)
+	}
+	w.set(func() { w.devs["awg0"].rx = 1_000_000 })
+	eventually(t, m, "a point with traffic", func() bool {
+		for _, p := range view(m).Traffic {
+			if p[1] > 1_000_000 && p[2] == 0 {
+				return true
+			}
+		}
+		return false
+	})
+	n := len(view(m).Traffic)
+	if err := m.Restart("t1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(view(m).Traffic) < n {
+		t.Fatal("a restart cleared the chart")
+	}
+	eventually(t, m, "the chart fills", func() bool { return len(view(m).Traffic) == trafficPoints })
+	if rate(100, 40, 2) != 20 || rate(100, 300, 2) != 100 || rate(0, 5, 0) != 0 {
+		t.Fatal("rate")
+	}
+}
+
+// The check must not talk a tunnel out of being healed.
+func TestInternetCheckInDoubt(t *testing.T) {
+	dead := func(*awgconf.Config, int) bool { return false }
+	for name, c := range map[string]struct {
+		seen    bool
+		gateway string
+		down    bool
+	}{
+		"it worked before":           {true, "ppp0", true},
+		"it never worked here":       {false, "ppp0", false},
+		"no way out at all":          {false, "", true},
+		"the way out is this tunnel": {true, "awg0", false},
+	} {
+		m, w := newWorld(t)
+		w.passes, w.noWAN, w.gateway, m.wan.seen = dead, true, c.gateway, c.seen
+		putWarp(t, m, true)
+		if got := m.offline(m.ctx); got != c.down {
+			t.Errorf("%s: offline %v", name, got)
+		}
+	}
+	m, w := newWorld(t)
+	m.time.askAgain = time.Hour
+	for range 5 {
+		m.offline(m.ctx)
+	}
+	if w.wanAsked != 1 {
+		t.Errorf("asked %d times at once", w.wanAsked)
+	}
+}

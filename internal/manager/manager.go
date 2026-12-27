@@ -44,6 +44,9 @@ type Manager struct {
 	reserved  map[string]bool // interfaces of tunnels being created or deleted
 	allocMu   sync.Mutex      // serialises reserveIface
 
+	wan      internet
+	speeding sync.Mutex // held during a speed test: two would spoil each other
+
 	kn *keenetic.Interfaces // nil or inactive outside a Keenetic
 }
 

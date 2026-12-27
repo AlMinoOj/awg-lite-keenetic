@@ -41,6 +41,7 @@ type TunnelView struct {
 	HealStage string             `json:"heal_stage,omitempty"`
 	Peers     []engine.PeerStats `json:"peers,omitempty"`
 	Samples   []health.Sample    `json:"samples,omitempty"`
+	Traffic   []TrafficPoint     `json:"traffic,omitempty"`
 	Baseline  float64            `json:"baseline"`
 	Fails     int                `json:"fails"`
 	Uptime    float64            `json:"uptime"`
