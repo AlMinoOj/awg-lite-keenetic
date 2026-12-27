@@ -28,8 +28,9 @@ type Device struct {
 	tun  tun.Device
 	dev  *device.Device
 
-	mu     sync.Mutex
-	closed bool
+	mu      sync.Mutex
+	closed  bool
+	counted bool // in the memory limit, see ManageMemory
 }
 
 // Verbose enables amneziawg-go debug logs.
@@ -63,7 +64,10 @@ func OpenBind(ctx context.Context, name string, t tun.Device, bind conn.Bind, cf
 	} else {
 		logger = newLogger(name)
 	}
-	d := &Device{Name: name, tun: t}
+	d := &Device{Name: name, tun: t, counted: !quiet}
+	if d.counted {
+		countTunnels(1)
+	}
 	d.dev = device.NewDevice(t, bind, logger)
 	if err := d.Apply(ctx, cfg, fwmark, endpoints); err != nil {
 		d.Close()
@@ -127,6 +131,9 @@ func (d *Device) Close() {
 	}
 	d.closed = true
 	d.dev.Close()
+	if d.counted {
+		countTunnels(-1)
+	}
 }
 
 // PeerStats is runtime info for one peer.

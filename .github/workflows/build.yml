@@ -22,6 +22,8 @@ jobs:
       - run: sh -n install.sh && sh -n packaging/S99awg-lite
       - run: go vet ./... && go test -race ./...
       - run: node --test tests/panel.test.mjs
+      - run: sh packaging/notes.sh "${GITHUB_REF_NAME#v}" # no release without a description
+        if: github.ref_type == 'tag'
       - run: sh build.sh "${GITHUB_REF_NAME#v}"
         if: github.ref_type == 'tag'
       - run: sh build.sh dev
@@ -37,7 +39,9 @@ jobs:
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*.gz dist/SHA256SUMS dist/S99awg-lite dist/install.sh
+        run: |
+          sh packaging/notes.sh "${GITHUB_REF_NAME#v}" > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file notes.md dist/*.gz dist/SHA256SUMS dist/S99awg-lite dist/install.sh
 
   install-test:
     needs: build

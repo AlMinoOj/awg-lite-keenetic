@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -38,10 +37,7 @@ func main() {
 	logPath := flag.String("log", "", "файл лога с ротацией по размеру (по умолчанию stdout)")
 	probe := flag.String("probe", "", "диагностика: проверить рукопожатие туннеля (имя или интерфейс) с разными TUN/bind и выйти")
 	flag.Parse()
-	if os.Getenv("GOMEMLIMIT") == "" {
-		// soft limit: the router has ~500 MB shared with everything else
-		debug.SetMemoryLimit(48 << 20)
-	}
+	engine.ManageMemory()
 	if *showVer {
 		fmt.Println("awg-lite", version)
 		return
