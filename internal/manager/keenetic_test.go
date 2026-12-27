@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"awg-lite/internal/keenetic"
 )
@@ -122,6 +123,7 @@ func TestTunnelLifeInFirmware(t *testing.T) {
 
 func TestForeignInterfaceIsNotOpened(t *testing.T) {
 	m, w := newWorld(t)
+	m.time.retry = []time.Duration{time.Hour} // a retry would show as "starting" for a moment
 	f := withFirmware(t, m, w)
 	tun := putWarp(t, m, true)
 	tun.Iface = "opkgtun0"
@@ -171,6 +173,7 @@ func TestSecretsStayOut(t *testing.T) {
 // is registered then, and one on firc's interface is taken off it.
 func TestLateFirmware(t *testing.T) {
 	m, w := newWorld(t)
+	m.time.retry = []time.Duration{time.Hour} // a retry would show as "starting" for a moment
 	f, open := newFirmware(t, m, w)
 	f.silent = true
 	for _, x := range [][2]string{{"t3", "awg5"}, {"t2", "opkgtun1"}, {"t1", "opkgtun0"}} {

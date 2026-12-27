@@ -18,6 +18,7 @@ import (
 
 func TestFailedStartIsRetried(t *testing.T) {
 	m, w := newWorld(t)
+	m.time.retry = []time.Duration{300 * time.Millisecond, time.Millisecond} // time to look at the first failure
 	putWarp(t, m, true)
 	w.openErrs = 3
 	if err := m.Start("t1"); err == nil {
