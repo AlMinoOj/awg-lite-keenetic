@@ -45,27 +45,21 @@ func TestWebRTCSignatures(t *testing.T) {
 	}
 }
 
-func TestApplyMaskMode(t *testing.T) {
+func TestApplyMask(t *testing.T) {
 	p, _ := GetProfile("awg3.1")
-	base := p.Params()
+	base := p.Params(nil)
 	if MaskKind(base["i1"]) != MaskQUIC {
 		t.Fatal("awg3.1 must carry a QUIC I1 by default")
 	}
-	w := ApplyMaskMode(base, MaskWebRTC)
+	w := applyMask(base, MaskWebRTC, nil)
 	if MaskKind(w["i1"]) != MaskWebRTC || MaskKind(w["i2"]) != MaskWebRTC || w["jc"] != base["jc"] {
 		t.Fatalf("webrtc: %v", w)
 	}
 	if MaskKind(base["i1"]) != MaskQUIC {
 		t.Fatal("input must not be modified")
 	}
-	q := ApplyMaskMode(w, MaskQUIC)
+	q := applyMask(w, MaskQUIC, nil)
 	if MaskKind(q["i1"]) != MaskQUIC || q["i2"] != "" {
 		t.Fatalf("quic after webrtc: %v", q)
-	}
-	if f := WithFreshMask(w, false); MaskKind(f["i1"]) != MaskWebRTC || f["i1"] == w["i1"] {
-		t.Fatal("fresh WebRTC mask must be a new ICE check")
-	}
-	if ApplyMaskMode(base, MaskAuto)["i1"] != base["i1"] {
-		t.Fatal("auto keeps params")
 	}
 }

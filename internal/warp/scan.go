@@ -61,13 +61,17 @@ type Identity struct {
 	AddrV4     string
 }
 
-// Candidate is one endpoint+params combination.
+// Identity returns the part of an account a tunnel needs.
+func (a *Account) Identity() Identity {
+	return Identity{PrivateKey: a.PrivateKey, PeerKey: a.PeerKey, AddrV4: a.AddrV4}
+}
+
+// Candidate is one endpoint+recipe combination.
 type Candidate struct {
-	Endpoint  string            `json:"endpoint"`
-	Profile   string            `json:"profile"`
-	Params    map[string]string `json:"-"`
-	Keepalive string            `json:"-"`
-	Mask      string            `json:"mask,omitempty"` // SNI of a QUIC I1, if any
+	Endpoint string `json:"endpoint"`
+	Profile  string `json:"profile"`
+	Mask     string `json:"mask,omitempty"` // SNI of a QUIC I1, if any
+	Recipe   Recipe `json:"-"`
 }
 
 // Result of probing one candidate.
@@ -176,8 +180,8 @@ func Better(a, b Result) bool {
 	return a.RTT < b.RTT
 }
 
-// BuildConfig assembles a WARP config for an identity, endpoint and params.
-func BuildConfig(id Identity, endpoint string, params map[string]string, keepalive string, mtu int) *awgconf.Config {
+// buildConfig assembles a WARP config for an identity, endpoint and params.
+func buildConfig(id Identity, endpoint string, params map[string]string, keepalive string, mtu int) *awgconf.Config {
 	cfg := &awgconf.Config{}
 	cfg.Interface.PrivateKey = id.PrivateKey
 	addr := id.AddrV4
@@ -228,8 +232,7 @@ func probe(ctx context.Context, id Identity, c Candidate, o ScanOptions) Result 
 		r.Err = "адрес: " + err.Error()
 		return r
 	}
-	cfg := BuildConfig(id, c.Endpoint, c.Params, c.Keepalive, 1280)
-	cfg.DropServerSide()
+	cfg := c.Recipe.Config(id, c.Endpoint, 1280)
 	mt := memtun.New(1280)
 	dev, err := engine.Open(ctx, "scan", mt, cfg, o.Fwmark, map[int]string{0: c.Endpoint}, true)
 	if err != nil {

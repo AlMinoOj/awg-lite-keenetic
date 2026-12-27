@@ -83,7 +83,6 @@ func main() {
 	defer stop()
 
 	m := manager.New(ctx, st)
-	m.ApplyLogSettings(st.Settings())
 	m.StartAll()
 
 	srv := &http.Server{Addr: addr, Handler: web.Handler(m), ReadHeaderTimeout: 10 * time.Second}

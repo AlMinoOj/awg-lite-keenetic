@@ -22,11 +22,15 @@ func TestProfilesApplyToDevice(t *testing.T) {
 	defer dev.Close()
 	for round := 0; round < 2; round++ {
 		for i, p := range append(Profiles(), Profiles()...) {
-			params := p.Params()
+			mode := MaskQUIC
 			if i >= len(Profiles()) {
-				params = ApplyMaskMode(params, MaskWebRTC)
+				mode = MaskWebRTC
 			}
-			cfg := BuildConfig(id, "162.159.192.1:2408", params, p.Keepalive, 1280)
+			r, err := NewRecipe(p.Name, mode, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := buildConfig(id, "162.159.192.1:2408", r.Params, r.Keepalive, 1280)
 			if dropped := cfg.DropServerSide(); len(dropped) != 0 {
 				t.Fatalf("%s: profile contains server-side params %v", p.Name, dropped)
 			}

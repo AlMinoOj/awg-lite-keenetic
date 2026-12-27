@@ -65,34 +65,20 @@ func TestMaskSNINotQUIC(t *testing.T) {
 	}
 }
 
-func TestWithFreshMask(t *testing.T) {
-	p, _ := GetProfile("awg1.5-quic")
-	base := p.Params()
-	if MaskSNI(base["i1"]) == "" {
-		t.Fatal("awg1.5-quic must carry a real QUIC I1")
+func TestCleanDomains(t *testing.T) {
+	got, bad := CleanDomains([]string{" https://Example.COM/ ", "bad", "example.com", "a b.c", ""})
+	if len(got) != 1 || got[0] != "example.com" || len(bad) != 2 {
+		t.Fatalf("%v, bad %v", got, bad)
 	}
-	fresh := WithFreshMask(base, false)
-	if fresh["i1"] == base["i1"] || fresh["jc"] != base["jc"] {
-		t.Fatal("fresh mask must replace only i1")
+	for range 5 {
+		if sni := MaskSNI(got.QUICSignature()); sni != "example.com" {
+			t.Fatalf("SNI %q is not from the pool", sni)
+		}
 	}
-	if WithFreshMask(base, true)["i1"] != base["i1"] {
-		t.Fatal("overridden i1 must be kept")
+	if got, _ := CleanDomains(DefaultMaskDomains()); got != nil {
+		t.Fatal("the built-in list must be stored as empty")
 	}
-	stun, _ := GetProfile("awg1.5-stun")
-	sp := stun.Params()
-	if WithFreshMask(sp, false)["i1"] != sp["i1"] {
-		t.Fatal("non-QUIC i1 must be kept")
-	}
-}
-
-func TestSetMaskDomains(t *testing.T) {
-	defer SetMaskDomains(nil)
-	SetMaskDomains([]string{" https://Example.COM/ ", "bad", "example.com", "a b.c"})
-	if got := MaskDomains(); len(got) != 1 || got[0] != "example.com" {
-		t.Fatalf("%v", got)
-	}
-	SetMaskDomains(nil)
-	if len(MaskDomains()) != len(DefaultMaskDomains()) {
-		t.Fatal("empty list must restore the built-in pool")
+	if MaskSNI(Domains(nil).QUICSignature()) == "" {
+		t.Fatal("an empty pool must fall back to the built-in one")
 	}
 }

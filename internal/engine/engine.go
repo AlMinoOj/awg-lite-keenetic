@@ -286,6 +286,22 @@ func ResolveEndpoint(ctx context.Context, ep string) (string, error) {
 	return net.JoinHostPort(ips[0].String(), port), nil
 }
 
+// ResolveEndpoints resolves the endpoint of every peer, for Apply.
+func ResolveEndpoints(ctx context.Context, cfg *awgconf.Config) (map[int]string, error) {
+	eps := map[int]string{}
+	for i, p := range cfg.Peers {
+		if p.Endpoint == "" {
+			continue
+		}
+		ep, err := ResolveEndpoint(ctx, p.Endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("эндпоинт %s: %w", p.Endpoint, err)
+		}
+		eps[i] = ep
+	}
+	return eps, nil
+}
+
 // Rebind moves the device to a fresh random local UDP port. Useful when a
 // particular 5-tuple is stuck (load balancer / DPI drops that flow).
 func (d *Device) Rebind() error {

@@ -20,7 +20,8 @@ jobs:
         with:
           go-version-file: go.mod
       - run: sh -n install.sh && sh -n packaging/S99awg-lite
-      - run: go vet ./... && go test ./...
+      - run: go vet ./... && go test -race ./...
+      - run: node --test tests/panel.test.mjs
       - run: sh build.sh "${GITHUB_REF_NAME#v}"
         if: github.ref_type == 'tag'
       - run: sh build.sh dev

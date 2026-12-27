@@ -127,7 +127,7 @@ func isICECheck(tag string) bool {
 
 // Mask modes of a WARP tunnel: which I1 disguise scans and healing may use.
 const (
-	MaskAuto   = ""       // as the profile generates it
+	MaskAuto   = ""       // either one
 	MaskQUIC   = "quic"   // real QUIC Initial with a real site's SNI
 	MaskWebRTC = "webrtc" // ICE connectivity check of a WebRTC call
 )
@@ -158,19 +158,16 @@ func MaskLabel(tag string) string {
 	return ""
 }
 
-// ApplyMaskMode returns a copy of params with I1 (and, for WebRTC, I2) set to
-// a fresh disguise of the given mode. MaskAuto returns params as is.
-func ApplyMaskMode(params map[string]string, mode string) map[string]string {
-	if mode == MaskAuto {
-		return params
-	}
+// applyMask returns a copy of params with I1 (and, for WebRTC, I2) set to a
+// fresh disguise of the given kind.
+func applyMask(params map[string]string, mode string, d Domains) map[string]string {
 	out := make(map[string]string, len(params)+2)
 	for k, v := range params {
 		out[k] = v
 	}
 	switch mode {
 	case MaskQUIC:
-		out["i1"] = RandomQUICSignature()
+		out["i1"] = d.QUICSignature()
 		if MaskKind(out["i2"]) == MaskWebRTC {
 			delete(out, "i2")
 		}

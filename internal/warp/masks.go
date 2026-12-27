@@ -2,8 +2,8 @@ package warp
 
 import (
 	"math/rand/v2"
+	"slices"
 	"strings"
-	"sync"
 )
 
 // Domains for the QUIC I1 mask. A disguise reads best when the SNI is a site
@@ -36,74 +36,53 @@ var (
 	}
 )
 
-var (
-	maskMu     sync.RWMutex
-	maskCustom []string
-)
+// Domains is a pool of sites for the QUIC I1 mask; an empty one means the
+// built-in pool.
+type Domains []string
 
 // DefaultMaskDomains is the built-in pool.
-func DefaultMaskDomains() []string {
-	return append(append([]string(nil), MaskDomainsCloudflare...), MaskDomainsRU...)
+func DefaultMaskDomains() Domains {
+	return append(append(Domains(nil), MaskDomainsCloudflare...), MaskDomainsRU...)
 }
 
-// SetMaskDomains replaces the pool; an empty list restores the built-in one.
-func SetMaskDomains(list []string) {
-	var clean []string
+// CleanDomains tidies a list typed by the user (URLs become host names) and
+// returns the entries that are not domains separately. The built-in list comes
+// back as nil, so that it keeps following new versions.
+func CleanDomains(list []string) (pool Domains, bad []string) {
 	seen := map[string]bool{}
-	for _, d := range list {
-		d = strings.ToLower(strings.TrimSpace(d))
+	for _, raw := range list {
+		d := strings.ToLower(strings.TrimSpace(raw))
 		d = strings.TrimPrefix(strings.TrimPrefix(d, "https://"), "http://")
 		d = strings.TrimSuffix(d, "/")
-		if d == "" || seen[d] || len(d) > 253 || !strings.Contains(d, ".") || strings.ContainsAny(d, " /:") {
+		if d == "" || seen[d] {
+			continue
+		}
+		if len(d) > 253 || !strings.Contains(d, ".") || strings.ContainsAny(d, " /:") {
+			bad = append(bad, strings.TrimSpace(raw))
 			continue
 		}
 		seen[d] = true
-		clean = append(clean, d)
+		pool = append(pool, d)
 	}
-	maskMu.Lock()
-	maskCustom = clean
-	maskMu.Unlock()
-}
-
-// MaskDomains returns the active pool.
-func MaskDomains() []string {
-	maskMu.RLock()
-	defer maskMu.RUnlock()
-	if len(maskCustom) > 0 {
-		return append([]string(nil), maskCustom...)
+	if slices.Equal(pool, DefaultMaskDomains()) {
+		pool = nil
 	}
-	return DefaultMaskDomains()
+	return pool, bad
 }
 
-// RandomMaskDomain picks a domain from the active pool.
-func RandomMaskDomain() string {
-	p := MaskDomains()
-	return p[rand.IntN(len(p))]
+func (d Domains) random() string {
+	if len(d) == 0 {
+		d = DefaultMaskDomains()
+	}
+	return d[rand.IntN(len(d))]
 }
 
-// RandomQUICSignature returns a QUIC I1 for a random pool domain.
-func RandomQUICSignature() string {
+// QUICSignature returns a QUIC I1 for a random site of the pool.
+func (d Domains) QUICSignature() string {
 	for range 3 {
-		if s, err := QUICSignature(RandomMaskDomain()); err == nil {
+		if s, err := QUICSignature(d.random()); err == nil {
 			return s
 		}
 	}
 	return SigSTUN
-}
-
-// WithFreshMask returns a copy of params whose generated I1 disguise is
-// rebuilt: a QUIC mask for another random domain (so a scan tries many SNIs),
-// a WebRTC mask as a new ICE session. Params without a generated disguise (or
-// with a user-set I1, see overridden) are returned as is.
-func WithFreshMask(params map[string]string, overridden bool) map[string]string {
-	if overridden {
-		return params
-	}
-	switch MaskKind(params["i1"]) {
-	case MaskQUIC:
-		return ApplyMaskMode(params, MaskQUIC)
-	case MaskWebRTC:
-		return ApplyMaskMode(params, MaskWebRTC)
-	}
-	return params
 }

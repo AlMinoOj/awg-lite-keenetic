@@ -23,7 +23,6 @@ func runScan(profile string, per int) int {
 		return 1
 	}
 	fmt.Printf("аккаунт %s, адрес %s\n", acc.ID, acc.AddrV4)
-	id := warp.Identity{PrivateKey: acc.PrivateKey, PeerKey: acc.PeerKey, AddrV4: acc.AddrV4}
 	names := warp.ProfileNames()
 	if profile != "" {
 		names = []string{profile}
@@ -35,12 +34,10 @@ func runScan(profile string, per int) int {
 			fmt.Fprintln(os.Stderr, "неизвестный профиль", pn)
 			return 2
 		}
-		var cands []warp.Candidate
-		for _, ep := range warp.RandomEndpoints(per, warp.PrimaryPorts) {
-			cands = append(cands, warp.Candidate{Endpoint: ep, Profile: pn, Params: p.Params(), Keepalive: p.Keepalive})
-		}
+		r, _ := warp.NewRecipe(pn, warp.MaskAuto, nil, nil)
+		cands := r.Candidates(warp.RandomEndpoints(per, warp.PrimaryPorts), nil)
 		start := time.Now()
-		res := warp.Scan(ctx, id, cands, warp.ScanOptions{Concurrency: 6, Want: 5})
+		res := warp.Scan(ctx, acc.Identity(), cands, warp.ScanOptions{Concurrency: 6, Want: 5})
 		good := 0
 		for _, r := range res {
 			if r.OK {

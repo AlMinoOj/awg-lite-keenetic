@@ -92,17 +92,18 @@ func (s *srv) state(w http.ResponseWriter, r *http.Request) {
 	for _, p := range awgconf.Params {
 		params = append(params, paramView{p.Conf, p.UAPI, p.Kind, p.ServerSide, p.Version})
 	}
+	set := s.m.Store().Settings()
 	writeJSON(w, 200, map[string]any{
 		"version":      Version,
 		"tunnels":      s.m.Views(),
 		"events":       s.m.Events(),
 		"jobs":         s.m.Jobs(),
-		"settings":     s.m.Store().Settings(),
+		"settings":     set,
 		"log":          logInfo(),
 		"keenetic":     s.m.KeeneticInfo(),
 		"profiles":     warp.Profiles(),
 		"params":       params,
-		"signatures":   map[string]string{"QUIC": warp.RandomQUICSignature(), "WebRTC": warp.WebRTCSignatures(1)[0], "DNS": warp.SigDNS, "STUN": warp.SigSTUN, "SIP": warp.SigSIP},
+		"signatures":   map[string]string{"QUIC": set.MaskDomains.QUICSignature(), "WebRTC": warp.WebRTCSignatures(1)[0], "DNS": warp.SigDNS, "STUN": warp.SigSTUN, "SIP": warp.SigSIP},
 		"mask_default": warp.DefaultMaskDomains(),
 	})
 }
@@ -211,33 +212,16 @@ func logInfo() map[string]any {
 }
 
 func (s *srv) settings(w http.ResponseWriter, r *http.Request) {
-	var ns store.Settings
+	ns := store.Defaults() // for fields that are missing or null
 	if err := readJSON(r, &ns); err != nil {
 		fail(w, err, nil)
 		return
 	}
-	ns.ProbeTarget = strings.TrimSpace(ns.ProbeTarget)
-	if err := store.CheckProbeTarget(ns.ProbeTarget); err != nil {
+	warns, err := s.m.ChangeSettings(ns)
+	if err != nil {
 		fail(w, err, nil)
 		return
 	}
-	ns.Normalize()
-	old := s.m.Store().Settings()
-	if err := s.m.Store().Update(func(st *store.State) error { st.Settings = ns; return nil }); err != nil {
-		fail(w, err, nil)
-		return
-	}
-	var warns []string
-	if old.Listen != ns.Listen {
-		warns = append(warns, "адрес веб-интерфейса изменится после перезапуска сервиса")
-	}
-	if old.Fwmark != ns.Fwmark {
-		warns = append(warns, "fwmark применится после перезапуска туннелей")
-	}
-	if old.KeeneticOff != ns.KeeneticOff {
-		warns = append(warns, "регистрация туннелей в Keenetic изменится после перезапуска сервиса")
-	}
-	s.m.ApplyLogSettings(ns)
 	writeJSON(w, 200, map[string]any{"ok": true, "warnings": warns})
 }
 

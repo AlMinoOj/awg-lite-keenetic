@@ -351,7 +351,7 @@ dialog.wide{width:min(860px,calc(100vw - 24px))}
     <label class="f">Пакетов на проверку<input id="sCount" type="number" min="1"></label>
     <label class="f">Порог RTT, мс<input id="sRTT" type="number" min="1"></label>
     <label class="f">RTT × от базового<input id="sFactor" type="number" step="0.1" min="1"></label>
-    <label class="f">Порог потерь, %<input id="sLoss" type="number" min="0" max="100"></label>
+    <label class="f">Порог потерь, %<input id="sLoss" type="number" min="1" max="100"></label>
     <label class="f">Рукопожатие старше, с<input id="sHS" type="number" min="1"></label>
     <label class="f">Плохих проверок подряд<input id="sFail" type="number" min="1"></label>
     <label class="f">Пауза между заменами, с<input id="sCool" type="number" min="0"></label>
@@ -747,7 +747,8 @@ async function doWarp(){
   refresh();
 }
 const setMap={sInterval:'interval_sec',sRTT:'rtt_max_ms',sFactor:'rtt_factor',sLoss:'loss_max_pct',sHS:'handshake_max_sec',sFail:'fail_count',sCool:'cooldown_sec',sTarget:'probe_target',sCount:'probe_count',sPer:'scan_per_pool',sConc:'scan_concurrency',sTO:'scan_timeout_ms',sMark:'fwmark',sListen:'listen',sProxy:'api_proxy',sAIf:'api_iface'};
-function openSettings(){
+function openSettings(){fillSettings();setMsg($('sMsg'));dSet.showModal()}
+function fillSettings(){
   const s=S.settings;for(const[i,k]of Object.entries(setMap))$(i).value=s[k]??'';
   $('sExt').checked=s.scan_extended_ports;$('sRereg').checked=s.reregister;$('sNoFrag').checked=s.api_no_fragment;
   const K=S.keenetic||{};$('sKn').checked=!s.keenetic_off;$('sKn').disabled=!K.available;
@@ -755,7 +756,6 @@ function openSettings(){
   $('sProf').innerHTML=S.profiles.map(p=>`<label class="check"><input type="checkbox" value="${esc(p.name)}" ${(s.rotate_profiles||[]).includes(p.name)?'checked':''}> <span class="mono" style="font-size:12.5px">${esc(p.name)}</span></label>`).join('');
   $('sMask').value=((s.mask_domains&&s.mask_domains.length)?s.mask_domains:(S.mask_default||[])).join('\n');maskNote();
   $('sLogKB').value=s.log_max_kb||512;$('sLogFiles').value=s.log_files||2;$('sEvMax').value=s.events_max||300;logNote();
-  setMsg($('sMsg'));dSet.showModal();
 }
 function kb(n){return n>=1024?(n/1024).toLocaleString('ru',{maximumFractionDigits:1})+' МБ':Math.round(n)+' КБ'}
 function logNote(){
@@ -763,18 +763,20 @@ function logNote(){
   $('sLogNote').textContent=(L.path?`Лог: ${L.path}, сейчас ${kb((L.bytes||0)/1024)}. `:'Лог пишется в stdout (файл не задан). ')+`Когда файл дорастает до ${kb(k)}, он уходит в архив (.1, .2…), а самый старый удаляется: на флеше не больше ${kb(k*f)}. События панели хранятся в памяти, старые вытесняются.`}
 function maskNote(){const n=$('sMask').value.split('\n').filter(x=>x.trim()).length;
   $('sMaskNote').textContent=`${n} ${PR.select(n)==='one'?'домен':PR.select(n)==='few'?'домена':'доменов'}. Профили awg3.0 и 3.1 (и режим маски «QUIC») кладут в I1 настоящий QUIC Initial с SNI одного из них; сканер пробует разные домены и запоминает рабочий. Пустое поле — встроенный список.`}
+// An empty number means "the default", which the router fills in for null.
+const num=el=>el.value.trim()===''?null:+el.value;
 async function doSettings(){
   const s={...S.settings};
-  for(const[i,k]of Object.entries(setMap)){const el=$(i);s[k]=el.type==='number'?+el.value:el.value.trim()}
+  for(const[i,k]of Object.entries(setMap)){const el=$(i);s[k]=el.type==='number'?num(el):el.value.trim()}
   s.scan_extended_ports=$('sExt').checked;s.reregister=$('sRereg').checked;s.api_no_fragment=$('sNoFrag').checked;
   if(!$('sKn').disabled)s.keenetic_off=!$('sKn').checked;
   s.rotate_profiles=[...$('sProf').querySelectorAll('input:checked')].map(i=>i.value);
   s.mask_domains=$('sMask').value.split('\n').map(x=>x.trim()).filter(Boolean);
-  s.log_max_kb=+$('sLogKB').value||512;s.log_files=+$('sLogFiles').value||2;s.events_max=+$('sEvMax').value||300;
+  s.log_max_kb=num($('sLogKB'));s.log_files=num($('sLogFiles'));s.events_max=num($('sEvMax'));
   try{const r=await api('PUT','/api/settings',s);
-    if(r.warnings&&r.warnings.length)setMsg($('sMsg'),'Сохранено.\n'+r.warnings.join('\n'),'w');else dSet.close();
+    await refresh();
+    if(r.warnings&&r.warnings.length){fillSettings();setMsg($('sMsg'),'Сохранено.\n'+r.warnings.join('\n'),'w')}else dSet.close();
   }catch(e){setMsg($('sMsg'),e.message,'e')}
-  refresh();
 }
 </script>
 </body>

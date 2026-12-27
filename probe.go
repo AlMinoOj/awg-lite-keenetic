@@ -57,10 +57,10 @@ func runProbe(dir, name, epOverride string, rescan bool, sustain string) int {
 		if sustain != "all" {
 			pl = strings.Split(sustain, ",")
 		}
-		return probeSustain(t, fwmark, pl, 30)
+		return probeSustain(t, fwmark, pl, 30, st.Settings().MaskDomains)
 	}
 	if rescan && t.Warp != nil {
-		return probeRescan(t, fwmark)
+		return probeRescan(t, fwmark, st.Settings().MaskDomains)
 	}
 	ep := ""
 	if len(cfg.Peers) > 0 {
@@ -121,14 +121,10 @@ func runProbe(dir, name, epOverride string, rescan bool, sustain string) int {
 
 // probeRescan finds a working endpoint with the scanner, reconnects to it with
 // fresh devices, then runs a live-like device that rotates its local port.
-func probeRescan(t *store.Tunnel, fwmark int) int {
+func probeRescan(t *store.Tunnel, fwmark int, sites warp.Domains) int {
 	w := t.Warp
-	id := warp.Identity{PrivateKey: w.Account.PrivateKey, PeerKey: w.Account.PeerKey, AddrV4: w.Account.AddrV4}
-	p, _ := warp.GetProfile(w.Profile)
-	var cands []warp.Candidate
-	for _, ep := range warp.RandomEndpoints(2, warp.PrimaryPorts) {
-		cands = append(cands, warp.Candidate{Endpoint: ep, Profile: p.Name, Params: p.Params(), Keepalive: p.Keepalive})
-	}
+	id := w.Account.Identity()
+	cands := w.Recipe.Candidates(warp.RandomEndpoints(2, warp.PrimaryPorts), sites)
 	ctx := context.Background()
 	start := time.Now()
 	res := warp.Scan(ctx, id, cands, warp.ScanOptions{Want: 1, Fwmark: fwmark})
@@ -136,11 +132,11 @@ func probeRescan(t *store.Tunnel, fwmark int) int {
 		fmt.Println("сканер не нашёл рабочих эндпоинтов")
 		return 1
 	}
-	ep := res[0].Endpoint
+	ep, rec := res[0].Endpoint, res[0].Recipe
 	fmt.Printf("сканер: %s OK за %.0f с (рукопож. %.0f мс, RTT %.0f мс)\n", ep, time.Since(start).Seconds(), res[0].Handshake, res[0].RTT)
 	ok := 0
 	for i := 1; i <= 8; i++ {
-		r := warp.Scan(ctx, id, []warp.Candidate{{Endpoint: ep, Profile: p.Name, Params: p.Params(), Keepalive: p.Keepalive}}, warp.ScanOptions{Fwmark: fwmark, Timeout: 6 * time.Second})
+		r := warp.Scan(ctx, id, rec.Candidates([]string{ep}, sites), warp.ScanOptions{Fwmark: fwmark, Timeout: 6 * time.Second})
 		s := "OK"
 		if !r[0].OK {
 			s = r[0].Err
@@ -158,8 +154,7 @@ func probeRescan(t *store.Tunnel, fwmark int) int {
 		fmt.Println("  TUN:", err)
 		return 1
 	}
-	cfg := warp.BuildConfig(id, ep, p.Params(), p.Keepalive, 1280)
-	cfg.DropServerSide()
+	cfg := rec.Config(id, ep, 1280)
 	dev, err := engine.OpenBind(ctx, "probe-live", td, conn.NewDefaultBind(), cfg, fwmark, nil, !engine.Verbose)
 	if err != nil {
 		fmt.Println("  open:", err)

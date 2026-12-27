@@ -1,0 +1,405 @@
+package manager
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"time"
+
+	"awg-lite/internal/awgconf"
+	"awg-lite/internal/engine"
+	"awg-lite/internal/health"
+	"awg-lite/internal/store"
+	"awg-lite/internal/warp"
+)
+
+const portTries = 5 // local ports to try before giving up on an endpoint
+
+// work is an attempt to get the tunnel connected: the first handshake after a
+// start, or a healing. A session has at most one. It ends early when the
+// session stops or the connection is edited, because then it would be fixing
+// something that no longer exists.
+type work struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	heal   bool
+	edited bool // cancelled by an edit
+}
+
+// begin starts a work on s, or returns nil if a healing is running or the
+// session is over. A healing replaces the search for the first handshake.
+func (r *runner) begin(s *session, heal bool) *work {
+	var w *work
+	r.with(s, func() {
+		if s.dev == nil || s.work != nil && s.work.heal {
+			return
+		}
+		if s.work != nil {
+			s.work.cancel()
+		}
+		w = &work{heal: heal}
+		w.ctx, w.cancel = context.WithCancel(s.ctx)
+		s.work = w
+		if heal {
+			s.status = "healing"
+		}
+	})
+	return w
+}
+
+// during runs fn while w is still the session's current work.
+func (r *runner) during(s *session, w *work, fn func()) {
+	r.with(s, func() {
+		if s.work == w {
+			fn()
+		}
+	})
+}
+
+// interrupt cancels the current work, if any: the connection it was fixing
+// has just been edited.
+func (r *runner) interrupt() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.cur
+	if s == nil || s.work == nil {
+		return
+	}
+	s.work.cancel()
+	s.work.edited = true
+	if s.work.heal {
+		s.status, s.stage, s.err = "up", "", ""
+	}
+	s.work = nil
+}
+
+// watch gets the tunnel connected and then checks it periodically.
+func (r *runner) watch(s *session) {
+	for r.connect(s) {
+		// the connection was edited meanwhile: give the new one its chance
+	}
+	for s.ctx.Err() == nil {
+		set := r.m.st.Settings()
+		r.check(s, set)
+		select {
+		case <-time.After(time.Duration(set.IntervalSec) * time.Second):
+		case <-s.ctx.Done():
+		}
+	}
+}
+
+// connect gives a freshly started tunnel a few local ports to find a working
+// 5-tuple before the checks begin. It returns true if an edit cut it short.
+func (r *runner) connect(s *session) (again bool) {
+	w := r.begin(s, false)
+	if w == nil {
+		return false
+	}
+	defer w.cancel()
+	if !waitHandshake(w.ctx, s.dev, time.Time{}, r.m.time.grace) && w.ctx.Err() == nil {
+		n, ok := r.tryPorts(s, w, "")
+		if t, found := r.m.st.Tunnel(r.id); !found {
+			return false
+		} else if ok {
+			r.m.logf(t.Name, "info", "рукопожатие получено, помогло: %s", portNote(n))
+		} else if w.ctx.Err() == nil {
+			r.m.logf(t.Name, "warn", "нет рукопожатия, не помогло: %s", portNote(n))
+		}
+	}
+	r.with(s, func() {
+		again = w.edited
+		if s.work == w {
+			s.work = nil
+		}
+	})
+	return again
+}
+
+// check measures the tunnel once and heals it when it is due.
+func (r *runner) check(s *session, set store.Settings) {
+	t, ok := r.m.st.Tunnel(r.id)
+	if !ok {
+		return
+	}
+	idle, edits := true, 0
+	r.with(s, func() {
+		idle, edits = s.work == nil, s.edits
+		if idle && !t.Monitor {
+			s.status, s.err = "up", ""
+		}
+	})
+	if !idle || !t.Monitor {
+		return
+	}
+	path, err := pathOf(t, set)
+	if err != nil {
+		return
+	}
+	hs := s.dev.LastHandshake()
+	never := hs.IsZero()
+	if never {
+		hs = s.started
+	}
+	age := time.Since(hs)
+	m := r.m.probe.Measure(s.ctx, path)
+	if s.ctx.Err() != nil {
+		return
+	}
+	m.HandshakeAge, m.NoHandshake = age, never
+
+	var v health.Verdict
+	r.with(s, func() {
+		if s.work != nil || s.edits != edits { // this is about the previous connection
+			return
+		}
+		v = s.health.Observe(m, limitsOf(set))
+		if v.Bad {
+			s.status = "degraded"
+		} else {
+			s.status, s.err = "up", ""
+		}
+	})
+	if v.Degraded {
+		r.m.logf(t.Name, "warn", "деградация: %s", v.Reason)
+	}
+	if v.HealDue && t.AutoHeal {
+		if w := r.begin(s, true); w != nil {
+			r.heal(s, w, v.Reason)
+		}
+	}
+}
+
+// heal replaces a bad connection and records how that went.
+func (r *runner) heal(s *session, w *work, reason string) {
+	defer w.cancel()
+	ok := false
+	if t, found := r.m.st.Tunnel(r.id); found {
+		r.m.logf(t.Name, "warn", "самолечение: %s", reason)
+		ok = r.repair(s, w, t)
+	}
+	r.during(s, w, func() {
+		s.work, s.stage = nil, ""
+		s.health.Healed(ok, time.Now())
+		if ok {
+			s.status, s.err = "up", ""
+		} else {
+			s.status, s.err = "degraded", "самолечение не нашло рабочей замены, повтор позже"
+		}
+	})
+}
+
+// repair tries new local ports on the same endpoint (which also resolves its
+// name again) and then, for WARP, searches for another connection.
+func (r *runner) repair(s *session, w *work, t *store.Tunnel) bool {
+	m, set := r.m, r.m.st.Settings()
+	n, ok := r.tryPorts(s, w, "смена локального порта")
+	if w.ctx.Err() != nil {
+		return false
+	}
+	path, err := pathOf(t, set)
+	if ok && err == nil && m.probe.Works(w.ctx, path, limitsOf(set)) {
+		m.logf(t.Name, "info", "восстановлено, помогло: %s", portNote(n))
+		return true
+	}
+	if w.ctx.Err() != nil {
+		return false
+	}
+	if t.Kind != "warp" || t.Warp == nil {
+		m.logf(t.Name, "warn", "не помогло: %s", portNote(n))
+		return false
+	}
+
+	r.setStage(s, w, "поиск эндпоинта")
+	q := m.newSearch(w.ctx, set, t.Name)
+	q.Account, q.Recipe = &t.Warp.Account, t.Warp.Recipe
+	q.Current, q.Good = t.Warp.Endpoint, t.Warp.GoodEndpoints
+	q.Stage = func(stage, progress string) {
+		if progress != "" {
+			stage += ": " + progress
+		}
+		r.setStage(s, w, stage)
+	}
+	f, err := m.find.Find(w.ctx, q)
+	if err != nil {
+		if w.ctx.Err() == nil {
+			m.logf(t.Name, "error", "самолечение не удалось: %v", err)
+		}
+		return false
+	}
+	since := time.Now()
+	if err := r.adopt(s, w, f); err != nil {
+		if w.ctx.Err() == nil {
+			m.logf(t.Name, "error", "%s: %v", f.Why, err)
+		}
+		return false
+	}
+	m.logf(t.Name, "info", "%s: %s", f.Why, describe(f))
+	if waitHandshake(w.ctx, s.dev, since, m.time.port) {
+		return true
+	}
+	n, ok = r.tryPorts(s, w, "новый эндпоинт, смена локального порта")
+	if ok {
+		m.logf(t.Name, "info", "рукопожатие с новым эндпоинтом, помогло: %s", portNote(n))
+	} else if w.ctx.Err() == nil {
+		m.logf(t.Name, "warn", "новый эндпоинт не отвечает, не помогло: %s", portNote(n))
+	}
+	return ok
+}
+
+// adopt saves a found connection and switches the running device to it.
+func (r *runner) adopt(s *session, w *work, f *warp.Found) error {
+	r.op.Lock()
+	defer r.op.Unlock()
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	t, ok := r.m.st.Tunnel(r.id)
+	if !ok || t.Warp == nil {
+		return errNoTunnel
+	}
+	t.Warp = &store.WarpInfo{Account: *f.Account, Recipe: f.Recipe, Endpoint: f.Endpoint, GoodEndpoints: f.Good}
+	cfg, err := EffectiveConfig(t)
+	if err != nil {
+		return err
+	}
+	if err := r.m.st.PutTunnel(t); err != nil {
+		return err
+	}
+	return r.push(w.ctx, s, t, cfg, nil)
+}
+
+func (r *runner) setStage(s *session, w *work, stage string) {
+	r.during(s, w, func() { s.stage = stage })
+}
+
+// tryPorts moves the tunnel to new local ports until a handshake completes:
+// one stuck 5-tuple is often enough to break a working endpoint. It returns
+// how many ports were tried. A port fixed in the config is left alone: the
+// tunnel only reconnects, and the count is 0. stage labels the progress.
+func (r *runner) tryPorts(s *session, w *work, stage string) (n int, ok bool) {
+	t, found := r.m.st.Tunnel(r.id)
+	if !found {
+		return 0, false
+	}
+	cfg, err := EffectiveConfig(t)
+	if err != nil {
+		return 0, false
+	}
+	// this may take many seconds without DNS, so not while holding op
+	eps, err := engine.ResolveEndpoints(w.ctx, cfg)
+	if w.ctx.Err() != nil {
+		return 0, false
+	}
+	if err != nil {
+		// DNS may go through this very tunnel: a new port can still revive it
+		r.m.logf(t.Name, "warn", "%v; используется прежний адрес", err)
+		eps = currentEndpoints(s.dev, cfg)
+	}
+	tries, fixed := portTries, cfg.Interface.ListenPort != 0
+	if fixed {
+		tries = 1
+	}
+	for i := 1; i <= tries; i++ {
+		switch {
+		case stage != "" && fixed:
+			r.setStage(s, w, "переподключение")
+		case stage != "":
+			r.setStage(s, w, fmt.Sprintf("%s: %d/%d", stage, i, tries))
+		}
+		since := time.Now()
+		if err := r.redial(s, w, cfg, eps, !fixed); err != nil {
+			if w.ctx.Err() == nil {
+				r.m.logf(t.Name, "warn", "переподключение: %v", err)
+			}
+			return n, false
+		}
+		if !fixed {
+			n = i
+		}
+		if ok = waitHandshake(w.ctx, s.dev, since, r.m.time.port); ok || w.ctx.Err() != nil {
+			return n, ok
+		}
+	}
+	return n, false
+}
+
+// redial re-applies the peers so that a handshake starts at once, from a new
+// random local port if move is set.
+func (r *runner) redial(s *session, w *work, cfg *awgconf.Config, eps map[int]string, move bool) error {
+	r.op.Lock()
+	defer r.op.Unlock()
+	if err := w.ctx.Err(); err != nil { // stopped or edited: cfg is out of date
+		return err
+	}
+	if move {
+		if err := s.dev.Rebind(); err != nil {
+			return err
+		}
+	}
+	return s.dev.Apply(w.ctx, cfg, r.m.st.Settings().Fwmark, eps)
+}
+
+// currentEndpoints returns the peer addresses the device uses now.
+func currentEndpoints(dev device, cfg *awgconf.Config) map[int]string {
+	eps := map[int]string{}
+	st, _ := dev.Stats()
+	for i, p := range cfg.Peers {
+		for _, x := range st {
+			if x.PublicKey == p.PublicKey {
+				eps[i] = x.Endpoint
+			}
+		}
+	}
+	return eps
+}
+
+// portNote says how a reconnect was done.
+func portNote(n int) string {
+	if n == 0 {
+		return "переподключение без смены порта"
+	}
+	return fmt.Sprintf("смена локального порта (%d)", n)
+}
+
+// waitHandshake waits for a handshake newer than since.
+func waitHandshake(ctx context.Context, dev device, since time.Time, timeout time.Duration) bool {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if dev.LastHandshake().After(since) {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline.C:
+			return false
+		case <-tick.C:
+		}
+	}
+}
+
+func limitsOf(set store.Settings) health.Limits {
+	return health.Limits{
+		Loss:         float64(set.LossMaxPct) / 100,
+		RTT:          float64(set.RTTMaxMs),
+		RTTFactor:    set.RTTFactor,
+		HandshakeAge: time.Duration(set.HandshakeMaxSec) * time.Second,
+		Fails:        set.FailCount,
+		Cooldown:     time.Duration(set.CooldownSec) * time.Second,
+	}
+}
+
+func pathOf(t *store.Tunnel, set store.Settings) (health.Path, error) {
+	cfg, err := EffectiveConfig(t)
+	if err != nil {
+		return health.Path{}, err
+	}
+	var src netip.Addr
+	if a := addrsOf(cfg); len(a) > 0 {
+		src = a[0].Addr()
+	}
+	return health.Path{Iface: t.Iface, Src: src, Target: set.ProbeTarget, Count: set.ProbeCount}, nil
+}
