@@ -42,7 +42,7 @@ func newInterfaces(t *testing.T, off bool) (*Interfaces, *fakeRCI, *devices) {
 	f, c := newFake(t)
 	d := &devices{exist: map[string]bool{"opkgtun1": true, "opkgtun2": true}, addrs: map[string]int{}}
 	i := open(context.Background(), c, off, System{Exists: d.exists, SetAddrs: d.set}, func(_, msg string) { t.Log(msg) })
-	i.time = timing{device: 30 * time.Millisecond, poll: time.Millisecond, addr: 20 * time.Millisecond, save: 20 * time.Millisecond}
+	i.time = timing{device: 30 * time.Millisecond, poll: time.Millisecond, addr: 20 * time.Millisecond, save: 20 * time.Millisecond, patient: 50 * time.Millisecond, probes: []time.Duration{time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}}
 	i.release = func(dev string) error { delete(d.exist, dev); return nil }
 	return i, f, d
 }
@@ -190,4 +190,67 @@ func TestSwitchedOffOrAbsent(t *testing.T) {
 	if _, err := off.Allocate(ctx, nil); errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
+}
+
+// At boot awg-lite may be faster than the firmware.
+func TestFirmwareAnswersLate(t *testing.T) {
+	f, c := newFake(t)
+	f.silent = true
+	d := &devices{exist: map[string]bool{"opkgtun1": true}, addrs: map[string]int{}}
+	var warned []string
+	i := open(context.Background(), c, false, System{Exists: d.exists, SetAddrs: d.set}, func(_, msg string) { warned = append(warned, msg) })
+	i.time.probes = []time.Duration{time.Millisecond, 20 * time.Millisecond, 20 * time.Millisecond, 20 * time.Millisecond}
+	if i.Available() || i.Enabled() {
+		t.Fatal("nobody has answered")
+	}
+	f.ifs["OpkgTun2"] = map[string]any{"description": "deleted at boot"}
+	if removed, err := i.Remove(context.Background(), "opkgtun2"); removed || err != nil {
+		t.Fatalf("%v %v", removed, err)
+	}
+	late := make(chan struct{})
+	i.Watch(context.Background(), func() { close(late) })
+	began := time.Now()
+	_ = i.Await(context.Background(), "awg0") // not the firmware's: no reason to wait
+	if time.Since(began) > 10*time.Millisecond {
+		t.Fatal("a tunnel of our own had to wait")
+	}
+	time.AfterFunc(15*time.Millisecond, func() { f.mu.Lock(); f.silent = false; f.mu.Unlock() })
+	_ = i.Await(context.Background(), "opkgtun1")
+	if !i.Enabled() || i.Record("opkgtun1") != "OpkgTun1" || len(warned) != 0 {
+		t.Fatalf("enabled %v, warnings %v", i.Enabled(), warned)
+	}
+	select {
+	case <-late:
+	case <-time.After(time.Second):
+		t.Fatal("nobody was told")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ifs["OpkgTun2"] != nil {
+		t.Fatal("the record of a deleted tunnel was left behind")
+	}
+}
+
+func TestFirmwareNeverAnswers(t *testing.T) {
+	f, c := newFake(t)
+	f.silent = true
+	var warned []string
+	i := open(context.Background(), c, false, System{}, func(_, msg string) { warned = append(warned, msg) })
+	i.time.patient = 20 * time.Millisecond
+	_ = i.Await(context.Background(), "opkgtun1")
+	if len(warned) != 1 || !strings.Contains(warned[0], "opkgtun1") {
+		t.Fatalf("warnings %v", warned)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	i.time.patient = time.Hour
+	if err := i.Await(ctx, "opkgtun1"); err == nil || len(warned) != 1 { // switched off meanwhile
+		t.Fatalf("warnings %v", warned)
+	}
+	i.off = true
+	if _ = i.Await(context.Background(), "opkgtun1"); len(warned) != 1 {
+		t.Fatalf("switched off in the settings: %v", warned)
+	}
+	_ = (*Interfaces)(nil).Await(context.Background(), "opkgtun1")
+	(*Interfaces)(nil).Watch(context.Background(), nil)
 }

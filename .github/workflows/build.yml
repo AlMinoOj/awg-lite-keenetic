@@ -12,8 +12,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -35,15 +33,53 @@ jobs:
           dist/awg-lite-linux-arm64 -version
           dist/awg-lite-linux-mipsle -version
           dist/awg-lite-linux-mips -version
-      - name: release
-        if: github.ref_type == 'tag'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist
+          retention-days: 7
+
+  # the README command on a fresh Entware for every Keenetic architecture
+  install-test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64-k3.10, mipselsf-k3.4, mipssf-k3.4]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - run: sudo apt-get update -q && sudo apt-get install -yq qemu-user-binfmt
+      - run: sudo unshare -m bash tests/install-entware.sh ${{ matrix.arch }}
+
+  # nobody gets a version before it has been installed and started everywhere
+  release:
+    needs: install-test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           sh packaging/notes.sh "${GITHUB_REF_NAME#v}" > notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file notes.md dist/*.gz dist/SHA256SUMS dist/S99awg-lite dist/install.sh
-
-  install-test:
-    needs: build
-    if: github.ref_type == 'tag'
-    uses: ./.github/workflows/install-test.yml
+      - name: the files users get are the tested ones
+        run: |
+          url=https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME
+          for f in SHA256SUMS S99awg-lite $(cd dist && ls awg-lite-linux-*.gz); do
+            curl -fsSL --retry 10 --retry-delay 6 --retry-all-errors -o "/tmp/$f" "$url/$f"
+            cmp "/tmp/$f" "dist/$f"
+          done

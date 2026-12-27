@@ -16,7 +16,7 @@ func TestEchoRoundtrip(t *testing.T) {
 	copy(r[12:16], p[16:20])
 	copy(r[16:20], p[12:16])
 	r[20] = 0
-	from, id, seq, ok := ParseEchoReply(r, true)
+	from, id, seq, ok := ParseEchoReply(r)
 	if !ok || id != 77 || seq != 3 || from != dst {
 		t.Fatalf("%v %d %d %v", ok, id, seq, from)
 	}

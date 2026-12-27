@@ -2,13 +2,16 @@
 package web
 
 import (
+	"cmp"
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"awg-lite/internal/access"
 	"awg-lite/internal/awgconf"
 	"awg-lite/internal/logfile"
 	"awg-lite/internal/manager"
@@ -23,9 +26,9 @@ var indexHTML []byte
 var Version = "dev"
 
 // Handler builds the HTTP handler.
-func Handler(m *manager.Manager) http.Handler {
+func Handler(m *manager.Manager, a *access.Access) http.Handler {
 	mux := http.NewServeMux()
-	s := &srv{m: m}
+	s := &srv{m: m, access: a}
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -43,22 +46,13 @@ func Handler(m *manager.Manager) http.Handler {
 	mux.HandleFunc("PUT /api/settings", s.settings)
 	mux.HandleFunc("POST /api/jobs/{id}/cancel", s.cancelJob)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") })
-	return guard(mux)
+	return a.Guard(mux)
 }
 
-// guard blocks cross-site requests: every API call must carry a custom header,
-// which browsers cannot send cross-origin without a CORS preflight we never answer.
-func guard(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" && r.Header.Get("X-Awg-Lite") != "1" {
-			http.Error(w, "missing X-Awg-Lite header", http.StatusForbidden)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+type srv struct {
+	m      *manager.Manager
+	access *access.Access
 }
-
-type srv struct{ m *manager.Manager }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -73,10 +67,15 @@ func fail(w http.ResponseWriter, err error, warns []string) {
 
 func readJSON(r *http.Request, v any) error {
 	dec := json.NewDecoder(io.LimitReader(r.Body, 4<<20))
-	if err := dec.Decode(v); err != nil {
-		return errors.New("неверный JSON: " + err.Error())
+	err := dec.Decode(v)
+	var wrong *json.UnmarshalTypeError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &wrong) && strings.HasPrefix(wrong.Value, "number"):
+		return fmt.Errorf("%s: нужно целое число", store.NumberName(wrong.Field))
 	}
-	return nil
+	return errors.New("неверный JSON: " + err.Error())
 }
 
 type paramView struct {
@@ -133,13 +132,12 @@ func (s *srv) createWarp(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name, Profile string
 		MaskMode      string `json:"mask_mode"`
-		Overrides     map[string]string
 	}
 	if err := readJSON(r, &req); err != nil {
 		fail(w, err, nil)
 		return
 	}
-	id, err := s.m.CreateWarp(strings.TrimSpace(req.Name), req.Profile, req.MaskMode, req.Overrides)
+	id, err := s.m.CreateWarp(strings.TrimSpace(req.Name), req.Profile, req.MaskMode)
 	if err != nil {
 		fail(w, err, nil)
 		return
@@ -219,6 +217,13 @@ func (s *srv) settings(w http.ResponseWriter, r *http.Request) {
 	if err := readJSON(r, &ns); err != nil {
 		fail(w, err, nil)
 		return
+	}
+	next := cmp.Or(ns.Listen, store.Defaults().Listen)
+	if store.CheckListen(next) == nil && next != s.m.Store().Settings().Listen {
+		if err := s.access.Check(next); err != nil {
+			fail(w, err, nil)
+			return
+		}
 	}
 	warns, err := s.m.ChangeSettings(ns)
 	if err != nil {

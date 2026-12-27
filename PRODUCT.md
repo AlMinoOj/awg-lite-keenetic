@@ -29,7 +29,7 @@ Runs on the router with no external services, and self-heals WARP: it rotates th
 
 - A single embedded HTML file (vanilla JS, no build step, no external network requests: no web fonts, no CDNs), served by a Go binary of about 7.6 MB on a router with about 500 MB RAM.
 - AWG versions 1.0, 1.5, 2.0, 3.0 and 3.1, including mixing their parameters. IPv4 only. Any number of tunnels.
-- Tunnel states: up (работает), degraded (деградация), healing (лечение), down (выключен), error (ошибка).
+- Tunnel states: starting (запускается), connecting (подключается: nothing has answered yet), up (работает), unchecked (не проверяется: it answered once, monitoring is off), degraded (деградация), healing (лечение), down (выключен), error (ошибка).
 - The API requires the header `X-Awg-Lite: 1`.
 
 ## Product Principles

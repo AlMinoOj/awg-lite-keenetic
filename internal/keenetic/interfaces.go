@@ -29,13 +29,28 @@ type System struct {
 
 // timing holds the waits that tests shorten.
 type timing struct {
-	device time.Duration // for a device to appear or disappear
-	poll   time.Duration
-	addr   time.Duration // before the kernel address is put back
-	save   time.Duration // after the last change
+	device  time.Duration // for a device to appear or disappear
+	poll    time.Duration
+	addr    time.Duration   // before the kernel address is put back
+	save    time.Duration   // after the last change
+	patient time.Duration   // for the firmware to answer, before a tunnel starts without it
+	probes  []time.Duration // pauses between questions to a firmware that is silent
 }
 
-var defaultTiming = timing{device: 5 * time.Second, poll: 200 * time.Millisecond, addr: 2 * time.Second, save: 3 * time.Second}
+var defaultTiming = timing{device: 5 * time.Second, poll: 200 * time.Millisecond, addr: 2 * time.Second, save: 3 * time.Second,
+	patient: 30 * time.Second, probes: probes()}
+
+// probes asks every second at first, as the router may be booting, and gives
+// up after about ten minutes: this is not a Keenetic then.
+func probes() (out []time.Duration) {
+	for range 40 {
+		out = append(out, time.Second)
+	}
+	for range 56 {
+		out = append(out, 10*time.Second)
+	}
+	return out
+}
 
 // Interfaces keeps the tunnels' OpkgTun records in the firmware. It knows the
 // firmware's habits, so that its callers do not have to:
@@ -47,19 +62,25 @@ var defaultTiming = timing{device: 5 * time.Second, poll: 200 * time.Millisecond
 // On anything but a Keenetic, with the integration switched off, or on a nil
 // *Interfaces, the methods do nothing.
 type Interfaces struct {
-	rci       *Client
-	sys       System
-	avail, on bool
-	warn      func(tunnel, msg string) // for what goes wrong later on
-	time      timing
-	release   func(dev string) error
+	rci     *Client
+	sys     System
+	off     bool                     // the user's setting
+	warn    func(tunnel, msg string) // for what goes wrong later on
+	time    timing
+	release func(dev string) error
+
+	opened time.Time
+	found  chan struct{} // closed once the firmware has answered
 
 	mu      sync.Mutex
 	addrs   map[string]*time.Timer // pending address restores by device
 	save    *time.Timer
 	unsaved bool
 
+	orphans []string // devices of tunnels deleted before the firmware answered
+
 	saving sync.Mutex // held while the config is written
+	turn   sync.Mutex // held while a record is changed: at boot all tunnels come at once
 }
 
 // Open looks for the firmware. off is the user's setting; it is read only
@@ -74,16 +95,85 @@ func OpenAt(ctx context.Context, base string, sys System) *Interfaces {
 }
 
 func open(ctx context.Context, rci *Client, off bool, sys System, warn func(tunnel, msg string)) *Interfaces {
-	avail := rci.Available(ctx)
-	return &Interfaces{rci: rci, sys: sys, avail: avail, on: avail && !off, warn: warn,
-		time: defaultTiming, release: unpersist, addrs: map[string]*time.Timer{}}
+	f := &Interfaces{rci: rci, sys: sys, off: off, warn: warn, time: defaultTiming, release: unpersist,
+		opened: time.Now(), found: make(chan struct{}), addrs: map[string]*time.Timer{}}
+	if rci.Available(ctx) {
+		close(f.found)
+	}
+	return f
 }
 
-// Available reports whether this is a Keenetic router.
-func (f *Interfaces) Available() bool { return f != nil && f.avail }
+// Watch goes on asking for a firmware that has not answered yet: when the
+// router boots, awg-lite may be faster. late is called if it turns up; tunnels
+// that did not wait for it can be registered then. Call it once.
+func (f *Interfaces) Watch(ctx context.Context, late func()) {
+	if f == nil || f.Available() {
+		return
+	}
+	go func() {
+		for _, pause := range f.time.probes {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(pause):
+			}
+			if f.rci.Available(ctx) {
+				f.mu.Lock()
+				close(f.found)
+				orphans := f.orphans
+				f.orphans = nil
+				f.mu.Unlock()
+				for _, iface := range orphans {
+					if _, err := f.Remove(ctx, iface); err != nil {
+						f.warn("", err.Error())
+					}
+				}
+				if !f.off {
+					late()
+				}
+				return
+			}
+		}
+	}()
+}
+
+// Await gives a firmware that is still starting some time to answer before a
+// tunnel of its own is started. Without the firmware nobody could tell whether
+// the device is ours. The error is that of ctx, if it ended the wait.
+func (f *Interfaces) Await(ctx context.Context, iface string) error {
+	if f == nil || f.off || f.Available() || !Provides(iface) {
+		return nil
+	}
+	left := time.NewTimer(f.time.patient - time.Since(f.opened))
+	defer left.Stop()
+	select {
+	case <-f.found:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-left.C:
+		f.warn("", "прошивка не отвечает, "+iface+" запускается без регистрации")
+	}
+	return nil
+}
+
+// Provides reports whether a device name is one of the firmware's.
+func Provides(iface string) bool { return RecOf(iface) != "" }
+
+// Available reports whether this is a Keenetic router, as far as is known.
+func (f *Interfaces) Available() bool {
+	if f == nil {
+		return false
+	}
+	select {
+	case <-f.found:
+		return true
+	default:
+		return false
+	}
+}
 
 // Enabled reports whether tunnels are registered in the firmware.
-func (f *Interfaces) Enabled() bool { return f != nil && f.on }
+func (f *Interfaces) Enabled() bool { return f.Available() && !f.off }
 
 // Record is the firmware's name for a tunnel's interface, "" if it has none.
 func (f *Interfaces) Record(iface string) string {
@@ -120,6 +210,8 @@ func (f *Interfaces) ensure(ctx context.Context, t Tunnel, up bool) error {
 	if rec == "" {
 		return nil
 	}
+	f.turn.Lock()
+	defer f.turn.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if !up {
@@ -154,7 +246,16 @@ func (f *Interfaces) Down(ctx context.Context, iface string) error {
 // with the integration switched off too: the record may be left from before.
 func (f *Interfaces) Remove(ctx context.Context, iface string) (removed bool, err error) {
 	rec := RecOf(iface)
-	if rec == "" || !f.Available() {
+	if rec == "" || f == nil {
+		return false, nil
+	}
+	f.mu.Lock()
+	silent := !f.Available()
+	if silent { // it will be done when the firmware answers
+		f.orphans = append(f.orphans, iface)
+	}
+	f.mu.Unlock()
+	if silent {
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)

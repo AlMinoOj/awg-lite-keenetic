@@ -24,7 +24,6 @@ const (
 // Profile is a named WARP-compatible obfuscation preset.
 type Profile struct {
 	Name      string `json:"name"`
-	Version   string `json:"-"`
 	Desc      string `json:"desc"`
 	Keepalive string `json:"-"`
 	// Legacy profiles still work for tunnels that use them, but are not
@@ -62,30 +61,30 @@ func with(m map[string]string, kv ...string) map[string]string {
 }
 
 var profiles = []Profile{
-	{Name: "wg", Version: "WG", Desc: "чистый WireGuard без обфускации", Keepalive: "25", Legacy: true},
-	{Name: "awg1.0", Version: "1.0", Desc: "только junk-пакеты", Keepalive: "25", Legacy: true,
+	{Name: "wg", Desc: "чистый WireGuard без обфускации", Keepalive: "25", Legacy: true},
+	{Name: "awg1.0", Desc: "только junk-пакеты", Keepalive: "25", Legacy: true,
 		gen: func(r *rand.Rand, _ Domains) map[string]string { return junk(r, 3, 6, 40, 60, 10, 50) }},
-	{Name: "awg1.5-quic", Version: "1.5", Desc: "junk + I1: настоящий QUIC Initial с SNI популярного сайта", Keepalive: "25", Legacy: true,
+	{Name: "awg1.5-quic", Desc: "junk + I1: настоящий QUIC Initial с SNI популярного сайта", Keepalive: "25", Legacy: true,
 		gen: func(r *rand.Rand, d Domains) map[string]string {
 			return with(junk(r, 3, 6, 40, 60, 10, 50), "i1", d.QUICSignature())
 		}},
-	{Name: "awg1.5-dns", Version: "1.5", Desc: "junk + I1 под DNS-запрос", Keepalive: "25", Legacy: true,
+	{Name: "awg1.5-dns", Desc: "junk + I1 под DNS-запрос", Keepalive: "25", Legacy: true,
 		gen: func(r *rand.Rand, _ Domains) map[string]string {
 			return with(junk(r, 3, 6, 40, 60, 10, 50), "i1", SigDNS)
 		}},
-	{Name: "awg1.5-stun", Version: "1.5", Desc: "junk + I1 под STUN", Keepalive: "25", Legacy: true,
+	{Name: "awg1.5-stun", Desc: "junk + I1 под STUN", Keepalive: "25", Legacy: true,
 		gen: func(r *rand.Rand, _ Domains) map[string]string {
 			return with(junk(r, 3, 6, 40, 60, 10, 50), "i1", SigSTUN)
 		}},
-	{Name: "awg2.0", Version: "2.0", Desc: "случайные junk + цепочка I1-I3 (QUIC с SNI, DNS, STUN)", Keepalive: "25", Legacy: true,
+	{Name: "awg2.0", Desc: "случайные junk + цепочка I1-I3 (QUIC с SNI, DNS, STUN)", Keepalive: "25", Legacy: true,
 		gen: func(r *rand.Rand, d Domains) map[string]string {
 			return with(junk(r, 2, 8, 32, 80, 16, 128), "i1", d.QUICSignature(), "i2", SigDNS, "i3", SigSTUN)
 		}},
-	{Name: "awg3.0", Version: "3.0", Desc: "junk + I1-маска + content padding + плавающий keepalive", Keepalive: "20-30",
+	{Name: "awg3.0", Desc: "junk + I1-маска + content padding + плавающий keepalive", Keepalive: "20-30",
 		gen: func(r *rand.Rand, d Domains) map[string]string {
 			return with(junk(r, 3, 6, 40, 60, 10, 50), "i1", d.QUICSignature(), "content_padding_addition", "16-96")
 		}},
-	{Name: "awg3.1", Version: "3.1", Desc: "3.0 + DNS в I2 + случайные тайминги + DisableCookies", Keepalive: "20-30",
+	{Name: "awg3.1", Desc: "3.0 + DNS в I2 + случайные тайминги + DisableCookies", Keepalive: "20-30",
 		gen: func(r *rand.Rand, d Domains) map[string]string {
 			return with(junk(r, 3, 6, 40, 60, 10, 50),
 				"i1", d.QUICSignature(), "i2", SigDNS,

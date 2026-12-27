@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"awg-lite/internal/awgconf"
+	"awg-lite/internal/engine"
 	"awg-lite/internal/health"
 	"awg-lite/internal/keenetic"
 	"awg-lite/internal/store"
@@ -41,8 +41,7 @@ type Manager struct {
 	events    []Event
 	eventsMax int
 	jobs      map[string]*Job
-	panel     string          // where the panel is open
-	reserved  map[string]bool // interfaces of tunnels being created
+	reserved  map[string]bool // interfaces of tunnels being created or deleted
 	allocMu   sync.Mutex      // serialises reserveIface
 
 	kn *keenetic.Interfaces // nil or inactive outside a Keenetic
@@ -54,6 +53,7 @@ func New(ctx context.Context, st *store.Store) *Manager {
 	m.kn = keenetic.Open(ctx, st.Settings().KeeneticOff, keenetic.System{Exists: m.net.exists, SetAddrs: m.net.setAddrs},
 		func(tunnel, msg string) { m.logf(tunnel, "warn", "Keenetic: %s", msg) })
 	m.applyLogSettings(st.Settings())
+	m.kn.Watch(ctx, m.firmwareFound)
 	return m
 }
 
@@ -61,7 +61,7 @@ func newManager(ctx context.Context, st *store.Store) *Manager {
 	return &Manager{
 		st: st, ctx: ctx,
 		net: routerNetwork, probe: health.NewProber(), find: warp.NewFinder(), time: defaultTiming,
-		runners: map[string]*runner{}, jobs: map[string]*Job{},
+		runners: map[string]*runner{}, jobs: map[string]*Job{}, reserved: map[string]bool{},
 	}
 }
 
@@ -144,19 +144,40 @@ func (m *Manager) Delete(id string) error {
 	return nil
 }
 
-// StartAll brings up every enabled tunnel after awg-lite itself has started.
-// It may run while the panel is in use already: a tunnel the user has got to
-// first is left alone.
+// StartAll brings up every enabled tunnel after awg-lite itself has started,
+// all at once: one that waits for DNS must not hold up the others. It may run
+// while the panel is in use already: a tunnel the user has got to first is left
+// alone.
 func (m *Manager) StartAll() {
+	m.each(func(r *runner) error { return r.StartFirst() })
+}
+
+// firmwareFound takes in the firmware when it has answered late.
+func (m *Manager) firmwareFound() {
+	m.logf("", "info", "прошивка Keenetic ответила, туннели регистрируются")
+	m.each(func(r *runner) error {
+		if t, ok := m.st.Tunnel(r.id); !ok || !keenetic.Provides(t.Iface) {
+			return nil
+		}
+		return r.Reregister()
+	})
+}
+
+// each runs fn for every tunnel at the same time and waits for all.
+func (m *Manager) each(fn func(*runner) error) {
+	var wg sync.WaitGroup
 	for _, t := range m.st.Tunnels() {
 		r, err := m.runner(t.ID)
 		if err != nil {
 			continue
 		}
-		if err := r.StartFirst(); err != nil {
-			m.logf(t.Name, "error", "запуск: %v", err)
-		}
+		wg.Go(func() {
+			if err := fn(r); err != nil && !errors.Is(err, errSuperseded) {
+				m.logf(t.Name, "error", "запуск: %v", err)
+			}
+		})
 	}
+	wg.Wait()
 }
 
 // StopAll stops every tunnel (on shutdown).
@@ -181,11 +202,6 @@ func (m *Manager) ChangeSettings(ns store.Settings) (warns []string, err error) 
 		return nil, err
 	}
 	warns = ns.Normalize()
-	if ns.Listen != m.st.Settings().Listen {
-		if err := m.checkListen(ns.Listen); err != nil {
-			return nil, err
-		}
-	}
 	var old store.Settings
 	err = m.st.Update(func(st *store.State) error {
 		old, st.Settings = st.Settings, ns
@@ -205,37 +221,6 @@ func (m *Manager) ChangeSettings(ns store.Settings) (warns []string, err error) 
 		warns = append(warns, "регистрация туннелей в Keenetic изменится после перезапуска сервиса")
 	}
 	return warns, nil
-}
-
-// PanelOpened records the address the panel is open on. It is not always the
-// one in the settings.
-func (m *Manager) PanelOpened(addr string) {
-	m.mu.Lock()
-	m.panel = addr
-	m.mu.Unlock()
-}
-
-// checkListen makes sure the panel could open on a new address.
-func (m *Manager) checkListen(next string) error {
-	m.mu.Lock()
-	now := m.panel
-	m.mu.Unlock()
-	try := func(addr string) error {
-		l, err := net.Listen("tcp", addr)
-		if err != nil {
-			return fmt.Errorf("адрес веб-интерфейса %s не подходит: %w", next, err)
-		}
-		return l.Close()
-	}
-	host, port, err := net.SplitHostPort(next)
-	if err != nil {
-		return err
-	}
-	// the panel's own port is taken by the panel itself, so check the host alone
-	if _, p, _ := net.SplitHostPort(now); p == port {
-		return try(net.JoinHostPort(host, "0"))
-	}
-	return try(next)
 }
 
 // EffectiveConfig computes the config that runs on the device.
@@ -300,13 +285,15 @@ func (m *Manager) reserveIface() (iface string, release func()) {
 	m.allocMu.Lock()
 	defer m.allocMu.Unlock()
 	iface = m.nextIface()
+	return iface, m.hold(iface)
+}
+
+// hold keeps an interface name from being given to a new tunnel.
+func (m *Manager) hold(iface string) (release func()) {
 	m.mu.Lock()
-	if m.reserved == nil {
-		m.reserved = map[string]bool{}
-	}
+	defer m.mu.Unlock()
 	m.reserved[iface] = true
-	m.mu.Unlock()
-	return iface, func() {
+	return func() {
 		m.mu.Lock()
 		delete(m.reserved, iface)
 		m.mu.Unlock()
@@ -388,6 +375,13 @@ func (m *Manager) Import(name, text string) (*store.Tunnel, []string, error) {
 	}
 	if dropV6 {
 		warns = append(warns, "IPv6-адреса интерфейса игнорируются (только IPv4)")
+	}
+	run, err := EffectiveConfig(t)
+	if err == nil {
+		err = engine.Check(run)
+	}
+	if err != nil {
+		return nil, warns, err
 	}
 	if err := m.st.PutTunnel(t); err != nil {
 		return nil, warns, err

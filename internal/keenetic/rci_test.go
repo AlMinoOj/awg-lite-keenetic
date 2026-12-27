@@ -15,17 +15,20 @@ import (
 
 // fakeRCI keeps a tiny running config and applies the commands awg-lite sends.
 type fakeRCI struct {
-	mu    sync.Mutex
-	ifs   map[string]map[string]any
-	ns    []NameServer
-	posts []string
-	fail  string // refuse commands containing this text
+	mu     sync.Mutex
+	ifs    map[string]map[string]any
+	ns     []NameServer
+	posts  []string
+	fail   string // refuse commands containing this text
+	silent bool   // still booting
 }
 
 func (f *fakeRCI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {
+	case f.silent:
+		w.WriteHeader(http.StatusServiceUnavailable)
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "show/version"):
 		json.NewEncoder(w).Encode(map[string]any{"release": "5.0.6"})
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "show/rc/interface"):

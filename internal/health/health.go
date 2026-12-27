@@ -43,7 +43,6 @@ type Sample struct {
 	Time   time.Time `json:"t"`
 	RTT    float64   `json:"rtt"`
 	Loss   float64   `json:"loss"`
-	HSAge  float64   `json:"hs_age"`
 	Bad    bool      `json:"bad"`
 	Reason string    `json:"reason,omitempty"`
 }
@@ -90,7 +89,7 @@ func (h *Health) Observe(m Measurement, l Limits) Verdict {
 		}
 	}
 	v := Verdict{Sample: Sample{
-		Time: m.At, RTT: m.RTT, Loss: m.Loss, HSAge: m.HandshakeAge.Seconds(),
+		Time: m.At, RTT: m.RTT, Loss: m.Loss,
 		Bad: len(reasons) > 0, Reason: strings.Join(reasons, "; "),
 	}}
 	h.samples = append(h.samples, v.Sample)

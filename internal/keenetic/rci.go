@@ -159,7 +159,6 @@ type Record struct {
 	Description string
 	Public      bool
 	Address     string
-	Mask        string
 	MTU         int
 	Up          bool
 }
@@ -193,7 +192,6 @@ type rcIface struct {
 	IP struct {
 		Address struct {
 			Address string `json:"address"`
-			Mask    string `json:"mask"`
 		} `json:"address"`
 		MTU json.RawMessage `json:"mtu"`
 	} `json:"ip"`
@@ -217,7 +215,7 @@ func (c *Client) Records(ctx context.Context) (map[string]Record, error) {
 		}
 		mtu, _ := strconv.Atoi(strings.Trim(string(r.IP.MTU), `"`))
 		out[name] = Record{Description: r.Description, Public: r.SecurityLevel.Public,
-			Address: r.IP.Address.Address, Mask: r.IP.Address.Mask, MTU: mtu, Up: r.Up}
+			Address: r.IP.Address.Address, MTU: mtu, Up: r.Up}
 	}
 	return out, nil
 }

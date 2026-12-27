@@ -143,7 +143,7 @@ func PingVia(ctx context.Context, ifname string, src, dst netip.Addr, count int,
 		if err != nil {
 			continue
 		}
-		from, rid, rseq, ok := pkt.ParseEchoReply(buf[:n], true)
+		from, rid, rseq, ok := pkt.ParseEchoReply(buf[:n])
 		if !ok || rid != id || from != dst {
 			continue
 		}

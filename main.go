@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"awg-lite/internal/access"
 	"awg-lite/internal/engine"
 	"awg-lite/internal/logfile"
 	"awg-lite/internal/manager"
@@ -28,6 +29,7 @@ func main() {
 	listen := flag.String("listen", "", "адрес веб-интерфейса (переопределяет настройку)")
 	verbose := flag.Bool("v", false, "подробный лог amneziawg-go")
 	showVer := flag.Bool("version", false, "показать версию")
+	showPanel := flag.Bool("panel", false, "показать адрес веб-интерфейса из настроек (для установщика)")
 	scan := flag.Bool("scan", false, "проверить, работает ли WARP с этого роутера, и выйти (туннели не затрагиваются)")
 	scanProfile := flag.String("profile", "", "с какого профиля начать -scan")
 	logPath := flag.String("log", "", "файл лога с ротацией по размеру (по умолчанию stdout)")
@@ -35,6 +37,14 @@ func main() {
 	engine.ManageMemory()
 	if *showVer {
 		fmt.Println("awg-lite", version)
+		return
+	}
+	if *showPanel {
+		st, err := store.Open(filepath.Join(*dir, "state.json"))
+		if err != nil {
+			os.Exit(1)
+		}
+		fmt.Println(st.Settings().Listen)
 		return
 	}
 	if *scan {
@@ -79,9 +89,9 @@ func main() {
 	m := manager.New(ctx, st)
 	m.Migrate() // before the panel lets anyone edit the tunnels
 	m.Note("info", "awg-lite "+version)
-	srv := &http.Server{Handler: web.Handler(m), ReadHeaderTimeout: 10 * time.Second}
-	p := panel{addr: addr, fallback: store.Defaults().Listen, retry: 5 * time.Second, patience: time.Minute, note: m.Note, opened: m.PanelOpened}
-	go p.serve(ctx, srv)
+	a := access.New(addr, store.Defaults().Listen, func() []string { return st.Settings().PanelNames }, m.Note)
+	srv := &http.Server{Handler: web.Handler(m, a), ReadHeaderTimeout: 10 * time.Second}
+	go a.Serve(ctx, srv)
 	// after the panel: without DNS a start can take a long time
 	go m.StartAll()
 

@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"net"
@@ -106,7 +105,7 @@ func floodDead(t *testing.T) (*Device, *floodTun, *awgconf.Config) {
 	cfg := &awgconf.Config{Peers: []awgconf.Peer{{PublicKey: pub, Endpoint: "127.0.0.1:9", AllowedIPs: []string{"0.0.0.0/0"}, PersistentKeepalive: "1"}}}
 	cfg.Interface.PrivateKey = priv
 	tn := newFloodTun(true)
-	d, err := OpenBind(context.Background(), "flood", tn, NewLiteBind(), cfg, 0, nil, false)
+	d, err := OpenBind("flood", tn, NewLiteBind(), cfg, 0, map[int]string{0: cfg.Peers[0].Endpoint}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +147,7 @@ func TestFullQueueRecovers(t *testing.T) {
 
 	d, _, cfg := floodDead(t)
 	cfg.Peers[0].Endpoint = "127.0.0.1:" + port
-	if err := d.Apply(context.Background(), cfg, 0, nil); err != nil {
+	if err := d.Apply(cfg, 0, map[int]string{0: cfg.Peers[0].Endpoint}); err != nil {
 		t.Fatal(err)
 	}
 	for end := time.Now().Add(15 * time.Second); far.got.Load() < 5000; time.Sleep(10 * time.Millisecond) {

@@ -6,15 +6,19 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
+	"awg-lite/internal/access"
 	"awg-lite/internal/warp"
 )
 
 // Settings are global monitor/scanner settings.
 type Settings struct {
 	Listen string `json:"listen"`
+	// PanelNames are the user's own host names for the panel, see access.Guard.
+	PanelNames []string `json:"panel_names"`
 
 	IntervalSec     int     `json:"interval_sec"`
 	RTTMaxMs        int     `json:"rtt_max_ms"`
@@ -92,20 +96,29 @@ func CheckProbeTarget(s string) error {
 	return nil
 }
 
+// CheckListen checks the form of the panel's address; "" is the default.
+func CheckListen(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	n := 0
+	_, port, err := net.SplitHostPort(addr)
+	if err == nil {
+		n, err = net.LookupPort("tcp", port)
+	}
+	if err != nil || n == 0 {
+		return errors.New("адрес веб-интерфейса: нужен вид :2223 или 192.168.1.1:2223")
+	}
+	return nil
+}
+
 // Check reports settings that cannot be corrected without guessing.
 func (s Settings) Check() error {
 	if err := CheckProbeTarget(s.ProbeTarget); err != nil {
 		return err
 	}
-	if s.Listen != "" {
-		n := 0
-		_, port, err := net.SplitHostPort(s.Listen)
-		if err == nil {
-			n, err = net.LookupPort("tcp", port)
-		}
-		if err != nil || n == 0 {
-			return errors.New("адрес веб-интерфейса: нужен вид :2223 или 192.168.1.1:2223")
-		}
+	if err := CheckListen(s.Listen); err != nil {
+		return err
 	}
 	if !fwmarkOK(s.Fwmark) {
 		return errors.New("fwmark: нужно число от 0 (выключено) до 4294967295")
@@ -129,6 +142,8 @@ type Limit struct {
 	Min     float64 `json:"min"`
 	Max     float64 `json:"max"`
 	Default float64 `json:"default"`
+	// Zero is what 0 and less become where they are not allowed.
+	Zero float64 `json:"zero"`
 }
 
 // number is one numeric setting. This table is the only place that knows the
@@ -138,20 +153,19 @@ type number struct {
 	i         *int // one of the two
 	f         *float64
 	Limit
-	zero float64 // what 0 and less become where they are not allowed
 }
 
 func (s *Settings) numbers() []number {
 	d := Defaults()
 	i := func(key, name string, v *int, def, lo, hi int) number {
-		return number{key: key, name: name, i: v, Limit: Limit{float64(lo), float64(hi), float64(def)}, zero: float64(def)}
+		return number{key: key, name: name, i: v, Limit: Limit{float64(lo), float64(hi), float64(def), float64(def)}}
 	}
 	loss := i("loss_max_pct", "порог потерь", &s.LossMaxPct, d.LossMaxPct, 1, 100)
-	loss.zero = 1 // here 0 has a meaning, "no loss at all"; elsewhere people type it for "as usual"
+	loss.Zero = 1 // here 0 has a meaning, "no loss at all"; elsewhere people type it for "as usual"
 	return []number{
 		i("interval_sec", "интервал проверки", &s.IntervalSec, d.IntervalSec, 1, 3600),
 		i("rtt_max_ms", "порог RTT", &s.RTTMaxMs, d.RTTMaxMs, 1, 60000),
-		{key: "rtt_factor", name: "RTT от базового", f: &s.RTTFactor, Limit: Limit{1, 1000, d.RTTFactor}, zero: d.RTTFactor},
+		{key: "rtt_factor", name: "RTT от базового", f: &s.RTTFactor, Limit: Limit{1, 1000, d.RTTFactor, d.RTTFactor}},
 		loss,
 		i("handshake_max_sec", "возраст рукопожатия", &s.HandshakeMaxSec, d.HandshakeMaxSec, 1, 86400),
 		i("fail_count", "плохих проверок подряд", &s.FailCount, d.FailCount, 1, 1000),
@@ -168,11 +182,21 @@ func (s *Settings) numbers() []number {
 
 // Limits returns the ranges by JSON key.
 func Limits() map[string]Limit {
-	out := map[string]Limit{"fwmark": {0, math.MaxUint32, 0}}
+	out := map[string]Limit{"fwmark": {0, math.MaxUint32, 0, 0}}
 	for _, n := range new(Settings).numbers() {
 		out[n.key] = n.Limit
 	}
 	return out
+}
+
+// NumberName is what the user knows the number with this JSON key as.
+func NumberName(key string) string {
+	for _, n := range new(Settings).numbers() {
+		if n.key == key {
+			return n.name
+		}
+	}
+	return key
 }
 
 // fit moves the number into its range and returns a note if it had to.
@@ -185,7 +209,7 @@ func (n number) fit() string {
 	}
 	good := min(max(v, n.Min), n.Max)
 	if v <= 0 && n.Min > 0 {
-		good = n.zero
+		good = n.Zero
 	}
 	if good == v {
 		return ""
@@ -211,6 +235,7 @@ func (s *Settings) Normalize() (fixed []string) {
 	if s.Listen == "" {
 		s.Listen = d.Listen
 	}
+	s.PanelNames = cleanNames(s.PanelNames)
 	if !fwmarkOK(s.Fwmark) { // saved by an older version; no tunnel starts with it
 		s.Fwmark = 0
 		fixed = append(fixed, "fwmark: неверное значение убрано")
@@ -238,4 +263,19 @@ func (s *Settings) Normalize() (fixed []string) {
 		fixed = append(fixed, "убрано из доменов для маски (не домены): "+strings.Join(bad, ", ")+more)
 	}
 	return fixed
+}
+
+// cleanNames takes the host out of whatever was typed, be it a whole link.
+func cleanNames(in []string) (out []string) {
+	for _, n := range in {
+		n = strings.TrimSpace(n)
+		if _, rest, ok := strings.Cut(n, "://"); ok {
+			n = rest
+		}
+		n, _, _ = strings.Cut(n, "/")
+		if n = access.HostName(n); n != "" && !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	return out
 }

@@ -68,7 +68,7 @@ func (r *runner) interrupt() {
 	s.work.cancel()
 	s.work.edited = true
 	if s.work.heal {
-		s.status, s.stage, s.err = "up", "", ""
+		s.status, s.stage, s.err = connecting, "", ""
 	}
 	s.work = nil
 }
@@ -125,7 +125,7 @@ func (r *runner) check(s *session, set store.Settings) {
 	r.with(s, func() {
 		idle, edits = s.work == nil, s.edits
 		if idle && !t.Monitor {
-			s.status, s.err = "up", ""
+			s.status, s.err = connecting, "" // not judged any more, see fill
 		}
 	})
 	if !idle || !t.Monitor {
@@ -135,12 +135,7 @@ func (r *runner) check(s *session, set store.Settings) {
 	if err != nil {
 		return
 	}
-	hs := s.dev.LastHandshake()
-	never := hs.IsZero()
-	if never {
-		hs = s.started
-	}
-	age := time.Since(hs)
+	age, never := s.handshakeAge(s.dev.LastHandshake(), time.Now())
 	m := r.m.probe.Measure(s.ctx, path)
 	if s.ctx.Err() != nil {
 		return
@@ -170,6 +165,27 @@ func (r *runner) check(s *session, set store.Settings) {
 			r.heal(s, w, v.Reason)
 		}
 	}
+}
+
+// handshakeAge returns how long ago the last handshake was, or, if there was
+// none, how long the tunnel has been running. The library tells the time of day
+// of the handshake, and routers without a battery set their clock some time
+// after booting: a jump would make a fresh handshake look years old. So the
+// age is kept within what the monotonic clock says: the handshake happened
+// between the look that first saw it and the one before.
+func (s *session) handshakeAge(hs, now time.Time) (age time.Duration, never bool) {
+	before := s.looked
+	if before.IsZero() {
+		before = s.started
+	}
+	s.looked = now
+	if hs.IsZero() {
+		return now.Sub(s.started), true
+	}
+	if !hs.Equal(s.hs) {
+		s.hs, s.hsSeen, s.hsBefore = hs, now, before
+	}
+	return min(max(now.Sub(hs), now.Sub(s.hsSeen)), now.Sub(s.hsBefore)), false
 }
 
 var errNotHealed = errors.New("самолечение не нашло рабочей замены, повтор позже")
@@ -281,10 +297,14 @@ func (r *runner) adopt(s *session, w *work, f *warp.Found) error {
 	if err != nil {
 		return err
 	}
+	eps, err := r.resolve(cfg) // a lookup only if the user gave a name
+	if err != nil {
+		return err
+	}
 	if err := r.m.st.PutTunnel(t); err != nil {
 		return err
 	}
-	return r.push(w.ctx, s, t, cfg, nil)
+	return r.push(s, t, cfg, eps)
 }
 
 func (r *runner) setStage(s *session, w *work, stage string) {
@@ -355,7 +375,7 @@ func (r *runner) redial(s *session, w *work, cfg *awgconf.Config, eps map[int]st
 			return err
 		}
 	}
-	return s.dev.Apply(w.ctx, cfg, r.m.st.Settings().Mark(), eps)
+	return s.dev.Apply(cfg, r.m.st.Settings().Mark(), eps)
 }
 
 // currentEndpoints returns the peer addresses the device uses now.

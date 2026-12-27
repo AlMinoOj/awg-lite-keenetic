@@ -16,19 +16,31 @@ import (
 // firmware is a router whose OpkgTun0 belongs to firc; it creates devices for
 // new records.
 type firmware struct {
-	mu    sync.Mutex
-	recs  map[string]map[string]any
-	posts int
+	mu     sync.Mutex
+	recs   map[string]map[string]any
+	posts  int
+	silent bool // still booting
 }
 
 func withFirmware(t *testing.T, m *Manager, w *world) *firmware {
 	t.Helper()
-	f := &firmware{recs: map[string]map[string]any{"OpkgTun0": {"description": "firc:x", "up": true}}}
+	f, open := newFirmware(t, m, w)
+	if open(); !m.kn.Enabled() {
+		t.Fatal("the firmware was not found")
+	}
+	return f
+}
+
+func newFirmware(t *testing.T, m *Manager, w *world) (f *firmware, open func()) {
+	t.Helper()
+	f = &firmware{recs: map[string]map[string]any{"OpkgTun0": {"description": "firc:x", "up": true}}}
 	w.present = map[string]bool{"opkgtun0": true}
 	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		switch {
+		case f.silent:
+			rw.WriteHeader(http.StatusServiceUnavailable)
 		case r.Method == http.MethodPost:
 			f.posts++
 			var cmds []map[string]map[string]any
@@ -62,11 +74,9 @@ func withFirmware(t *testing.T, m *Manager, w *world) *firmware {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	m.kn = keenetic.OpenAt(m.ctx, srv.URL+"/", keenetic.System{Exists: m.net.exists, SetAddrs: m.net.setAddrs})
-	if !m.kn.Enabled() {
-		t.Fatal("the firmware was not found")
+	return f, func() {
+		m.kn = keenetic.OpenAt(m.ctx, srv.URL+"/", keenetic.System{Exists: m.net.exists, SetAddrs: m.net.setAddrs})
 	}
-	return f
 }
 
 func (f *firmware) rec(name string) map[string]any {
@@ -155,4 +165,47 @@ func TestSecretsStayOut(t *testing.T) {
 	if conf, err := m.ExportConf("t1"); err != nil || !strings.Contains(conf, secrets[0]) {
 		t.Fatalf("the exported config must be complete: %v", err)
 	}
+}
+
+// The firmware answers only after a tunnel has started without it: the tunnel
+// is registered then, and one on firc's interface is taken off it.
+func TestLateFirmware(t *testing.T) {
+	m, w := newWorld(t)
+	f, open := newFirmware(t, m, w)
+	f.silent = true
+	for _, x := range [][2]string{{"t3", "awg5"}, {"t2", "opkgtun1"}, {"t1", "opkgtun0"}} {
+		tun := putWarp(t, m, true)
+		tun.ID, tun.Iface = x[0], x[1]
+		if err := m.st.PutTunnel(tun); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.StartAll() // m.kn is nil: started without the firmware
+	w.set(func() {
+		if w.opens != 3 {
+			t.Fatalf("%d opens", w.opens)
+		}
+	})
+	f.mu.Lock()
+	f.silent = false
+	f.mu.Unlock()
+	open()
+	m.firmwareFound()
+	if v := view(m); v.Status != "error" || !strings.Contains(v.Error, "занят") || w.dev("opkgtun0").w != nil {
+		t.Fatalf("firc's interface: status %q, error %q", v.Status, v.Error)
+	}
+	if r := f.rec("OpkgTun1"); r["up"] != true || w.dev("opkgtun1").w == nil {
+		t.Fatalf("not registered: %v", r)
+	}
+	w.set(func() {
+		if w.opens != 4 {
+			t.Fatalf("%d opens: a tunnel that has nothing to do with the firmware was restarted", w.opens)
+		}
+	})
+	m.firmwareFound()
+	w.set(func() {
+		if w.opens != 4 {
+			t.Fatal("registered twice")
+		}
+	})
 }

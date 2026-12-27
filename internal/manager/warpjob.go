@@ -13,10 +13,9 @@ import (
 	"awg-lite/internal/warp"
 )
 
-// Job is an async operation (WARP creation, manual scan).
+// Job is the creation of a WARP tunnel in the background.
 type Job struct {
 	ID       string        `json:"id"`
-	Kind     string        `json:"kind"`
 	Status   string        `json:"status"` // running, done, error
 	Stage    string        `json:"stage"`
 	Progress warp.Progress `json:"progress"`
@@ -29,14 +28,9 @@ type Job struct {
 
 // CreateWarp registers a WARP account, finds a working endpoint/profile and
 // brings up a new tunnel. Runs as a background job; returns its ID.
-func (m *Manager) CreateWarp(name, profile, maskMode string, overrides map[string]string) (string, error) {
+func (m *Manager) CreateWarp(name, profile, maskMode string) (string, error) {
 	set := m.st.Settings()
-	profile = startProfile(profile, set)
-	ov, server, err := warp.ParseOverrides(overrides)
-	if err != nil {
-		return "", err
-	}
-	recipe, err := warp.NewRecipe(profile, maskMode, ov, set.MaskDomains)
+	recipe, err := warp.NewRecipe(startProfile(profile, set), maskMode, nil, set.MaskDomains)
 	if err != nil {
 		return "", err
 	}
@@ -44,10 +38,7 @@ func (m *Manager) CreateWarp(name, profile, maskMode string, overrides map[strin
 	if name == "" {
 		name = "warp-" + iface
 	}
-	if len(server) > 0 {
-		m.logf(name, "warn", "%s", serverSideNote(server))
-	}
-	j, ctx := m.newJob("warp")
+	j, ctx := m.newJob()
 	go func() {
 		defer release()
 		defer j.cancel()
@@ -198,9 +189,9 @@ func (m *Manager) Jobs() []Job {
 	return out
 }
 
-func (m *Manager) newJob(kind string) (*Job, context.Context) {
+func (m *Manager) newJob() (*Job, context.Context) {
 	ctx, cancel := context.WithCancel(m.ctx)
-	j := &Job{ID: newID(), Kind: kind, Status: "running", Started: time.Now(), cancel: cancel}
+	j := &Job{ID: newID(), Status: "running", Started: time.Now(), cancel: cancel}
 	m.mu.Lock()
 	m.jobs[j.ID] = j
 	// drop old finished jobs

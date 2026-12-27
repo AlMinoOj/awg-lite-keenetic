@@ -1,7 +1,6 @@
 package engine_test
 
 import (
-	"context"
 	"math"
 	"runtime"
 	"runtime/debug"
@@ -49,7 +48,7 @@ func TestMemoryLimitFollowsTunnels(t *testing.T) {
 
 	cfg := testConfig(t)
 	open := func(cfg *awgconf.Config, quiet bool) (*engine.Device, error) {
-		return engine.Open(context.Background(), "t", memtun.New(1280), cfg, 0, nil, quiet)
+		return engine.Open("t", memtun.New(1280), cfg, 0, map[int]string{0: cfg.Peers[0].Endpoint}, quiet)
 	}
 	before := heapMB()
 	var devs []*engine.Device
@@ -76,7 +75,7 @@ func TestMemoryLimitFollowsTunnels(t *testing.T) {
 	scan.Close()
 
 	bad := cfg.Clone()
-	bad.Peers[0].Endpoint = "127.0.0.1:0"
+	bad.Interface.AWG["jmin"], bad.Interface.AWG["jmax"] = "9", "5"
 	if _, err := open(bad, false); err == nil {
 		t.Fatal("no error")
 	}

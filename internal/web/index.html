@@ -101,7 +101,7 @@ input,select,textarea{caret-color:var(--acc)}
 .pill.error{color:var(--bad);background:var(--bad-soft);border-color:color-mix(in srgb,var(--bad) 35%,transparent)}
 .pill.run{color:var(--fg2);background:var(--raised);border-color:var(--seam)}
 .pill.run .ic{width:12px;height:12px;animation:spin 1.2s linear infinite}
-.pill.down,.pill.starting{color:var(--fg3);background:var(--raised);border-color:var(--seam)}
+.pill.down,.pill.starting,.pill.connecting,.pill.unchecked{color:var(--fg3);background:var(--raised);border-color:var(--seam)}
 .switch{margin-left:auto;display:inline-flex;align-items:center;gap:10px;font-size:13px;color:var(--fg2);cursor:pointer;user-select:none}
 .switch input{appearance:none;flex:none;width:34px;height:20px;padding:0;border:0;box-shadow:none;border-radius:999px;background:var(--seam2);position:relative;cursor:pointer;margin:0;transition:background .15s}
 .switch input::after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .18s var(--ease)}
@@ -366,7 +366,7 @@ dialog.wide{width:min(860px,calc(100vw - 24px))}
   <label class="check"><input type="checkbox" id="sRereg"> Перерегистрировать аккаунт WARP, если ничего не помогло</label>
   <div class="f" style="display:grid;gap:8px;font-size:12.5px;color:var(--fg2)">Профили для ротации при самолечении<div id="sProf" style="display:flex;flex-wrap:wrap;gap:8px 18px"></div></div>
   <label class="f">Домены для QUIC-маски (по одному в строке)<textarea id="sMask" spellcheck="false" style="min-height:120px" oninput="maskNote()"></textarea></label>
-  <div style="display:flex;gap:12px;align-items:center;margin-top:-6px"><span class="note" id="sMaskNote" style="flex:1"></span><button class="btn" style="height:28px" onclick="$('sMask').value=(S.mask_default||[]).join('\n');maskNote()">Встроенный список</button></div>
+  <div style="display:flex;gap:12px;align-items:center;margin-top:-6px"><span class="note" id="sMaskNote" style="flex:1"></span><button class="btn" style="height:28px" onclick="$('sMask').value=FIELD.lines.show(P.S.mask_default);maskNote()">Встроенный список</button></div>
   <div class="sect">Логи</div>
   <div class="fg">
     <label class="f">Размер лог-файла, КБ<input id="sLogKB" type="number" oninput="logNote()"></label>
@@ -378,6 +378,7 @@ dialog.wide{width:min(860px,calc(100vw - 24px))}
   <div class="fg">
     <label class="f">fwmark сокетов (0 — нет)<input id="sMark" type="number"></label>
     <label class="f">Адрес веб-интерфейса<input id="sListen" class="mono"></label>
+    <label class="f" title="Нужны, только если вы открываете панель не по IP-адресу, а по своему имени, например через KeenDNS">Имена панели<input id="sNames" class="mono" placeholder="awg.example.org"></label>
     <label class="f">Прокси для API WARP<input id="sProxy" class="mono" placeholder="socks5://127.0.0.1:1080"></label>
     <label class="f">Интерфейс для API WARP<input id="sAIf" class="mono" placeholder="напрямую"></label>
   </div>
@@ -389,12 +390,117 @@ dialog.wide{width:min(860px,calc(100vw - 24px))}
   <div class="foot"><button class="btn ghost" onclick="dSet.close()">Закрыть</button><button class="btn pri" onclick="doSettings()">Сохранить</button></div>
 </div></dialog>
 
+<script id="model">
+/* What the panel knows and decides. Nothing in this block touches the page:
+   tests/panel.test.mjs runs it as it is. */
+const PR=new Intl.PluralRules('ru');
+const one=(n,a,b)=>PR.select(n)==='one'?a:b;
+// order: what needs attention comes first; icon is the colour of the tab icon
+const STATUS={
+  error:{ru:'ошибка',order:0,count:()=>'с ошибкой',color:'var(--bad)',icon:'#F4645A',alarm:true},
+  healing:{ru:'лечение',order:1,count:n=>one(n,'лечится','лечатся'),color:'var(--warn-fill)',icon:'#D6A234',alarm:true},
+  degraded:{ru:'деградация',order:2,count:()=>'с деградацией',color:'var(--warn-fill)',icon:'#D6A234',alarm:true},
+  connecting:{ru:'подключается',order:3,count:n=>one(n,'подключается','подключаются'),color:'var(--off)'},
+  starting:{ru:'запускается',order:4,count:n=>one(n,'запускается','запускаются'),color:'var(--off)'},
+  up:{ru:'работает',order:5,count:n=>one(n,'работает','работают'),color:'var(--ok)',icon:'#3FB950'},
+  unchecked:{ru:'не проверяется',order:6,count:n=>one(n,'не проверяется','не проверяются'),color:'var(--off)'},
+  down:{ru:'выключен',order:7,count:n=>one(n,'выключен','выключены'),color:'var(--off)',icon:'#6E7681'},
+};
+const statusOf=t=>STATUS[t.status]||{ru:t.status,order:9,color:'var(--off)'};
+// The most urgent status of all tunnels, for the icon and the title.
+const worstOf=ts=>['error','healing','degraded','up'].find(k=>ts.some(t=>t.status===k))||'down';
+const byUrgency=ts=>[...ts].sort((a,b)=>statusOf(a).order-statusOf(b).order||a.name.localeCompare(b.name));
+
+const percent=p=>p&&p.total?Math.round(p.done/p.total*100):null;
+const progress=p=>p&&p.total?`${p.done}/${p.total}, рабочих ${p.good}`:'';
+const withWarnings=(text,w)=>w&&w.length?text+'\n'+w.join('\n'):text;
+
+// The global settings: a new one needs an input in the page and a line here.
+const SETTINGS=[
+  ['sInterval','interval_sec','number'],['sRTT','rtt_max_ms','number'],['sFactor','rtt_factor','number'],['sLoss','loss_max_pct','number'],
+  ['sHS','handshake_max_sec','number'],['sFail','fail_count','number'],['sCool','cooldown_sec','number'],['sTarget','probe_target','text'],
+  ['sCount','probe_count','number'],['sPer','scan_per_pool','number'],['sConc','scan_concurrency','number'],['sTO','scan_timeout_ms','number'],
+  ['sExt','scan_extended_ports','flag'],['sRereg','reregister','flag'],['sMask','mask_domains','lines'],
+  ['sLogKB','log_max_kb','number'],['sLogFiles','log_files','number'],['sEvMax','events_max','number'],
+  ['sMark','fwmark','number'],['sListen','listen','text'],['sNames','panel_names','hosts'],['sProxy','api_proxy','text'],['sAIf','api_iface','text'],
+  ['sNoFrag','api_no_fragment','flag'],['sKn','keenetic_off','unflag'],
+];
+// The name as the browser will send it: also out of a whole link, or in Cyrillic.
+function hostOf(v){try{return new URL(v.includes('://')?v:'http://'+v).hostname}catch{return v}}
+// How a setting looks in its input, and back. An empty number is sent as null:
+// the router puts the default there.
+const FIELD={
+  number:{show:v=>v??'',read:v=>String(v).trim()===''?null:+v},
+  text:{show:v=>v??'',read:v=>v.trim()},
+  lines:{show:v=>(v||[]).join('\n'),read:v=>v.split('\n').map(x=>x.trim()).filter(Boolean)},
+  hosts:{show:v=>(v||[]).join(', '),read:v=>v.split(/[\s,;]+/).filter(Boolean).map(hostOf)},
+  flag:{show:v=>!!v,read:v=>v},
+  unflag:{show:v=>!v,read:v=>!v},
+};
+// What the router will make of a number typed into a settings field.
+function within(limit,v){
+  if(String(v).trim()==='')return limit.default;
+  v=+v;
+  if(v<=0&&limit.min>0)v=limit.zero;
+  return Math.min(limit.max,Math.max(limit.min,v));
+}
+// Only what the user changed since the form was opened: self-healing may have
+// replaced the endpoint, profile or mask meanwhile, and a save must not undo it.
+function editPatch(base,now){
+  const p={};
+  for(const k in now)if(JSON.stringify(now[k])!==JSON.stringify(base[k]))p[k]=now[k];
+  return p;
+}
+
+// request(method,url,body) talks to the router; remember(id) keeps the choice
+// of tunnel for the next visit.
+function createPanel(request,remember=()=>{},sel=null){
+  const P={
+    S:{tunnels:[],events:[],jobs:[],profiles:[],params:[],signatures:{},settings:{},limits:{},masks:[]},
+    sel,tab:'overview',bottomTab:'events',loaded:false,
+    problem:'',  // why the data on the screen is old
+    form:null,   // the open settings of a tunnel: {id,name,base,saving}
+    cur:()=>P.S.tunnels.find(t=>t.id===P.sel),
+    pick(id){if(P.sel===id)return;P.sel=id;remember(id);P.setTab('overview')},
+    setTab(x){P.tab=x;P.form=null},
+    // openForm is called once the form is filled; values are what it shows.
+    openForm(t,values){P.form={id:t.id,name:t.name,base:values,saving:false}},
+    formOpen:id=>!!P.form&&P.form.id===id,
+  };
+  let asked=0,shown=0;
+  P.refresh=async()=>{
+    const n=++asked;
+    try{
+      const s=await request('GET','/api/state');
+      if(n<shown)return; // a newer answer was faster
+      shown=n;P.S=s;P.problem='';
+      if(!P.cur()){const first=byUrgency(s.tunnels)[0];P.sel=first?first.id:null;P.setTab('overview')}
+    }catch(e){
+      if(n>=shown)P.problem=e instanceof TypeError?'роутер не отвечает':e.message;
+    }
+  };
+  // save sends the open form. The answer may take long, and the user may be
+  // elsewhere by then: it says which tunnel it is about.
+  P.save=async now=>{
+    const f=P.form;
+    if(!f||f.saving)return null;
+    const about=(text,cls)=>({id:f.id,name:f.name,here:P.form===f,text,cls});
+    const p=editPatch(f.base,now);
+    if(!Object.keys(p).length)return about('Изменений нет.','o');
+    f.saving=true;
+    try{
+      const r=await request('PATCH','/api/tunnels/'+f.id,p);
+      f.base=now;
+      return r.warnings&&r.warnings.length?about(withWarnings('Сохранено.',r.warnings),'w'):about('Сохранено и применено.','o');
+    }catch(e){return about(withWarnings(e.message,e.warnings),'e')}
+    finally{f.saving=false}
+  };
+  return P;
+}
+</script>
 <script>
 const $=id=>document.getElementById(id);
-let S={tunnels:[],events:[],jobs:[],profiles:[],params:[],signatures:{},settings:{},limits:{},masks:[]};
-let sel=localStorage.getItem('awg.sel')||null, tab='overview', bottomTab='events', editFor=null, editBase=null, loaded=false;
-const statusRu={up:'работает',degraded:'деградация',healing:'лечение',down:'выключен',error:'ошибка',starting:'запускается'};
-const order={error:0,healing:1,degraded:2,starting:3,up:4,down:5};
+const P=createPanel(api,id=>localStorage.setItem('awg.sel',id),localStorage.getItem('awg.sel'));
 
 /* theme */
 function applyTheme(t){document.documentElement.dataset.theme=t;$('themeBtn').querySelector('use').setAttribute('href',t==='light'?'#i-moon':'#i-sun')}
@@ -413,7 +519,7 @@ async function api(method,url,body){
 }
 // an imported WARP config keeps its own profile and I1
 const imported=t=>!!(t.warp&&t.warp.imported);
-const maskBy=kind=>(S.masks||[]).find(m=>m.kind===kind)||{name:kind,desc:''};
+const maskBy=kind=>(P.S.masks||[]).find(m=>m.kind===kind)||{name:kind,desc:''};
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function isZero(t){return !t||t.startsWith('0001')}
 function ago(t){if(isZero(t))return'никогда';const s=(Date.now()-new Date(t))/1000;if(s<60)return Math.max(0,Math.round(s))+' с';if(s<3600)return Math.round(s/60)+' мин';if(s<86400)return Math.round(s/3600)+' ч';return Math.round(s/86400)+' дн'}
@@ -426,7 +532,6 @@ function ic(n,cls){return `<svg class="ic ${cls||''}" aria-hidden="true"><use hr
 function last(t){return (t.samples||[]).slice(-1)[0]}
 function peer(t){return (t.peers||[])[0]||{}}
 function endpoint(t){const p=peer(t);return p.endpoint||t.endpoint||'—'}
-function cur(){return S.tunnels.find(t=>t.id===sel)}
 /* replace markup only when it changed, keeping keyboard focus on the same control */
 function setHTML(el,html){
   if(el._h===html)return false;
@@ -437,40 +542,39 @@ function setHTML(el,html){
 }
 
 /* summary + rail */
-const PR=new Intl.PluralRules('ru');let lastWorst='';
+let lastWorst='';
 function renderTop(){
-  $('ver').textContent=S.version?'v'+S.version:'';
-  const c={};S.tunnels.forEach(t=>c[t.status]=(c[t.status]||0)+1);
-  const one=n=>PR.select(n)==='one';
-  const parts=[['up',n=>one(n)?'работает':'работают','var(--ok)'],['degraded',()=>'с деградацией','var(--warn-fill)'],['healing',n=>one(n)?'лечится':'лечатся','var(--warn-fill)'],['error',()=>'с ошибкой','var(--bad)'],['starting',n=>one(n)?'запускается':'запускаются','var(--off)'],['down',n=>one(n)?'выключен':'выключены','var(--off)']]
-    .filter(([k])=>c[k]).map(([k,l,col])=>`<span><i class="dot" style="background:${col};width:8px;height:8px"></i><b class="num">${c[k]}</b> ${l(c[k])}</span>`);
-  const worst=['error','healing','degraded','up'].find(k=>c[k])||'down';
+  $('ver').textContent=P.S.version?'v'+P.S.version:'';
+  const c={};P.S.tunnels.forEach(t=>c[t.status]=(c[t.status]||0)+1);
+  const parts=['up','degraded','healing','error','connecting','starting','unchecked','down'].filter(k=>c[k])
+    .map(k=>`<span><i class="dot" style="background:${STATUS[k].color};width:8px;height:8px"></i><b class="num">${c[k]}</b> ${STATUS[k].count(c[k])}</span>`);
+  const worst=worstOf(P.S.tunnels);
   if(worst!==lastWorst){lastWorst=worst;
-    const [hex,word]={error:['#F4645A','ошибка'],healing:['#D6A234','лечение'],degraded:['#D6A234','деградация'],up:['#3FB950',''],down:['#6E7681','']}[worst];
-    $('brandDot').setAttribute('fill',{error:'var(--bad)',healing:'var(--warn-fill)',degraded:'var(--warn-fill)',up:'var(--ok)',down:'var(--off)'}[worst]);
-    const fav=$('favicon');fav.href=fav.getAttribute('href').replace(/fill='%23[0-9A-Fa-f]{6}'\/%3E%3C\/svg/,`fill='%23${hex.slice(1)}'/%3E%3C/svg`);
-    document.title=word?`awg-lite · ${word}`:'awg-lite';}
+    const w=STATUS[worst];
+    $('brandDot').setAttribute('fill',w.color);
+    const fav=$('favicon');fav.href=fav.getAttribute('href').replace(/fill='%23[0-9A-Fa-f]{6}'\/%3E%3C\/svg/,`fill='%23${w.icon.slice(1)}'/%3E%3C/svg`);
+    document.title=w.alarm?`awg-lite · ${w.ru}`:'awg-lite';}
   setHTML($('summary'),parts.join(''));
-  $('tcount').textContent=S.tunnels.length||'';
+  $('tcount').textContent=P.S.tunnels.length||'';
 }
 function renderList(){
   const L=$('list');
-  if(!S.tunnels.length){
+  if(!P.S.tunnels.length){
     setHTML(L,`<div class="rail-empty"><p>Туннелей пока нет.</p></div>`);
     return;
   }
-  const ts=[...S.tunnels].sort((a,b)=>(order[a.status]??9)-(order[b.status]??9)||a.name.localeCompare(b.name));
+  const ts=byUrgency(P.S.tunnels);
   setHTML(L,ts.map(t=>{
     const s=last(t);
     const val=t.status==='down'?'выкл.':s&&s.rtt?Math.round(s.rtt)+' мс':'—';
     const loss=s&&t.status!=='down'?Math.round(s.loss*100)+'%':'';
-    return `<button class="item ${t.status==='down'?'off':''}" role="option" aria-selected="${t.id===sel}" data-id="${t.id}" onclick="pick('${t.id}')">
-      <i class="dot ${esc(t.status)}" title="${statusRu[t.status]||esc(t.status)}"></i>
+    return `<button class="item ${t.status==='down'?'off':''}" role="option" aria-selected="${t.id===P.sel}" data-id="${t.id}" onclick="pick('${t.id}')">
+      <i class="dot ${esc(t.status)}" title="${esc(statusOf(t).ru)}"></i>
       <span class="nm">${esc(t.name)}</span>
       <span class="val">${val}${loss?`<small>${loss}</small>`:''}</span>
-      <span class="sub">${esc(t.iface)} · ${t.kind==='warp'?'WARP':'импорт'} · ${statusRu[t.status]||esc(t.status)}</span></button>`}).join(''));
+      <span class="sub">${esc(t.iface)} · ${t.kind==='warp'?'WARP':'импорт'} · ${esc(statusOf(t).ru)}</span></button>`}).join(''));
 }
-function pick(id){if(sel!==id){sel=id;localStorage.setItem('awg.sel',id);tab='overview';editFor=null}renderList();renderDetail()}
+function pick(id){P.pick(id);renderList();renderDetail()}
 $('list').addEventListener('keydown',e=>{
   if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return;
   const items=[...document.querySelectorAll('.item')];const i=items.indexOf(document.activeElement);
@@ -480,14 +584,14 @@ $('list').addEventListener('keydown',e=>{
 
 /* detail */
 function renderDetail(){
-  const D=$('detail'),t=cur();
+  const D=$('detail'),t=P.cur();
   if(!t){
-    setHTML(D,S.tunnels.length?`<div class="blank"><div><h1>Выберите туннель</h1><p>Слева все туннели роутера, отсортированные так, что проблемные стоят выше.</p></div></div>`
+    setHTML(D,P.S.tunnels.length?`<div class="blank"><div><h1>Выберите туннель</h1><p>Слева все туннели роутера, отсортированные так, что проблемные стоят выше.</p></div></div>`
       :`<div class="blank"><div><h1>Подключите первый туннель</h1><p>WARP awg-lite создаст сам: зарегистрирует аккаунт и подберёт рабочий эндпоинт. Свой конфиг можно импортировать как .conf или vpn://. Маршрутизацию в туннели вы настраиваете сами.</p><div class="row"><button class="btn pri" onclick="openWarp()">${ic('plus')}Создать WARP</button><button class="btn" onclick="openImport()">${ic('import')}Импортировать конфиг</button></div></div></div>`);
     return;
   }
-  if(tab==='settings'&&editFor===t.id){renderHead(t);return}
-  if(tab==='settings'){D.innerHTML=headHTML(t)+'<div class="dbody" id="dbody"></div>';D._h=null;renderEdit(t);return}
+  if(P.tab==='settings'&&P.formOpen(t.id)){renderHead(t);return}
+  if(P.tab==='settings'){D.innerHTML=headHTML(t)+'<div class="dbody" id="dbody"></div>';D._h=null;renderEdit(t);return}
   setHTML(D,headHTML(t)+`<div class="dbody" id="dbody">${overviewHTML(t)}</div>`);
   drawChart(t);
 }
@@ -498,17 +602,17 @@ function headHTML(t){
   if(t.ndm)chips.push('Keenetic: '+t.ndm);
   return `<div id="dhead"><div class="dhead">
     <h1>${esc(t.name)}</h1>
-    <span class="pill ${esc(t.status)}"><i></i>${statusRu[t.status]||esc(t.status)}</span>
+    <span class="pill ${esc(t.status)}"><i></i>${esc(statusOf(t).ru)}</span>
     <span class="chips">${chips.map(c=>`<span class="chip">${esc(c)}</span>`).join('')}</span>
     <label class="switch"><input type="checkbox" data-k="enable" ${t.enabled?'checked':''} onchange="toggle('${t.id}',this.checked)">${t.enabled?'Включён':'Выключен'}</label>
   </div>
   <div class="tabs" role="tablist">
-    <button class="tab" role="tab" data-k="t-ov" aria-selected="${tab==='overview'}" onclick="setTab('overview')">Обзор</button>
-    <button class="tab" role="tab" data-k="t-set" aria-selected="${tab==='settings'}" onclick="setTab('settings')">Настройки</button>
+    <button class="tab" role="tab" data-k="t-ov" aria-selected="${P.tab==='overview'}" onclick="setTab('overview')">Обзор</button>
+    <button class="tab" role="tab" data-k="t-set" aria-selected="${P.tab==='settings'}" onclick="setTab('settings')">Настройки</button>
   </div></div>`;
 }
 function renderHead(t){const h=$('dhead'),html=headHTML(t);if(h&&h._h!==html){const n=document.createElement('div');n.innerHTML=html;const nh=n.firstElementChild;nh._h=html;h.replaceWith(nh)}}
-function setTab(x){tab=x;if(x!=='settings')editFor=null;renderDetail()}
+function setTab(x){P.setTab(x);renderDetail()}
 function overviewHTML(t){
   const p=peer(t),s=last(t),down=t.status==='down';
   let banners='';
@@ -516,10 +620,10 @@ function overviewHTML(t){
   if(t.error)banners+=`<div class="banner bad">${ic('alert')}<div>${esc(t.error)}</div></div>`;
   else if(s&&s.bad&&!t.heal_stage)banners+=`<div class="banner warn">${ic('alert')}<div>${esc(s.reason)}</div></div>`;
   const rtt=s&&s.rtt?Math.round(s.rtt):null, loss=s?Math.round(s.loss*100):null;
-  const rttCls=s&&s.bad&&rtt&&S.settings&&rtt>S.settings.rtt_max_ms?'warn':'';
+  const rttCls=s&&s.bad&&rtt&&P.S.settings&&rtt>P.S.settings.rtt_max_ms?'warn':'';
   const lossCls=loss>=100?'bad':loss>0?'warn':'';
   const hsAge=isZero(p.last_handshake)?null:(Date.now()-new Date(p.last_handshake))/1000;
-  const hsCls=hsAge==null&&!down?'bad':hsAge>(S.settings.handshake_max_sec)?'warn':'';
+  const hsCls=hsAge==null&&!down?'bad':hsAge>(P.S.settings.handshake_max_sec)?'warn':'';
   return banners+`
   <div class="strip">
     <div class="cell"><div class="k">Эндпоинт</div><div class="v s mono" title="${esc(endpoint(t))}">${esc(endpoint(t))}</div><div class="n" title="${t.mask?'I1 — '+esc(maskBy(t.mask_kind).name+', '+maskBy(t.mask_kind).desc):''}">${t.warp&&!imported(t)?'профиль '+esc(t.warp.profile):'из конфига'}${t.mask?' · маска '+esc(t.mask):''}</div></div>
@@ -528,7 +632,7 @@ function overviewHTML(t){
     <div class="cell"><div class="k">Рукопожатие</div><div class="v ${hsCls}">${down?'—':hsAge==null?'нет':ago(p.last_handshake)}</div><div class="n">${hsAge==null?'':'назад'}</div></div>
   </div>
   <div class="chart">
-    <div class="hd"><b>RTT, мс</b><span>${(t.samples||[]).length?'последние '+dur((t.samples.length)*(S.settings.interval_sec)):''}</span>
+    <div class="hd"><b>RTT, мс</b><span>${(t.samples||[]).length?'последние '+dur((t.samples.length)*(P.S.settings.interval_sec)):''}</span>
       <span class="lg"><span><i style="background:var(--acc)"></i>RTT</span><span><i style="background:var(--warn-soft);border:1px solid var(--warn-fill)"></i>плохая проверка</span></span></div>
     <div class="plot" id="plot"></div>
   </div>
@@ -576,20 +680,19 @@ function drawChart(t){
   const tl=`<text x="${L}" y="${H-4}">${esc(hhmm(sm[0].t).slice(0,5))}</text><text x="${W-R}" y="${H-4}" text-anchor="end">${esc(hhmm(sm[n-1].t).slice(0,5))}</text>`;
   setHTML(el,`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="График RTT"><g class="axis">${g}${tl}</g>${bad}<g class="axis">${base}</g>${lines}${lost}<g class="axis">${onset}${noReply}</g></svg>`);
 }
-addEventListener('resize',()=>{const t=cur();if(t&&tab==='overview')drawChart(t)});
+addEventListener('resize',()=>{const t=P.cur();if(t&&P.tab==='overview')drawChart(t)});
 
 /* tunnel settings tab */
-function maskOpts(sel_,cur_){sel_.innerHTML=[['','Авто — пробовать все: '+S.masks.map(m=>m.name).join(', ')],...S.masks.map(m=>[m.kind,m.name+' — '+m.desc])].map(([v,l])=>`<option value="${esc(v)}" ${v===cur_?'selected':''}>${esc(l)}</option>`).join('')}
-function profOpts(sel_,cur_,auto){sel_.innerHTML=(auto?'<option value="auto">авто (подобрать)</option>':'')+S.profiles.map(p=>`<option value="${esc(p.name)}" ${p.name===cur_?'selected':''}>${esc(p.name)} — ${esc(p.desc)}</option>`).join('')}
+function maskOpts(sel_,cur_){sel_.innerHTML=[['','Авто — пробовать все: '+P.S.masks.map(m=>m.name).join(', ')],...P.S.masks.map(m=>[m.kind,m.name+' — '+m.desc])].map(([v,l])=>`<option value="${esc(v)}" ${v===cur_?'selected':''}>${esc(l)}</option>`).join('')}
+function profOpts(sel_,cur_,auto){sel_.innerHTML=(auto?'<option value="auto">авто (подобрать)</option>':'')+P.S.profiles.map(p=>`<option value="${esc(p.name)}" ${p.name===cur_?'selected':''}>${esc(p.name)} — ${esc(p.desc)}</option>`).join('')}
 function ovRow(k,v){
-  const opts=S.params.map(p=>`<option value="${p.uapi}" ${p.uapi===k?'selected':''}>${p.conf} (${p.version}${p.server_side?', серверный':''})</option>`).join('')+`<option value="keepalive" ${k==='keepalive'?'selected':''}>PersistentKeepalive</option>`;
+  const opts=P.S.params.map(p=>`<option value="${p.uapi}" ${p.uapi===k?'selected':''}>${p.conf} (${p.version}${p.server_side?', серверный':''})</option>`).join('')+`<option value="keepalive" ${k==='keepalive'?'selected':''}>PersistentKeepalive</option>`;
   const d=document.createElement('div');d.className='ov';
   d.innerHTML=`<select aria-label="Параметр">${opts}</select><input class="mono" aria-label="Значение" value="${esc(v)}"><button class="btn ghost icon" onclick="this.parentNode.remove()" title="Убрать">${ic('x')}<span class="sr">Убрать</span></button>`;
   return d;
 }
 function addOv(k,v){$('eOv').appendChild(ovRow(k||'jc',v||''))}
 function renderEdit(t){
-  editFor=t.id;
   const B=$('dbody');
   B.innerHTML=`<div class="form">
     <div class="fg">
@@ -597,7 +700,7 @@ function renderEdit(t){
       <label class="f">MTU (0 — из конфига)<input id="eMTU" type="number" min="0" max="1500"></label>
       <div style="display:grid;gap:8px;align-content:end"><label class="check"><input type="checkbox" id="eMon"> Мониторинг</label><label class="check"><input type="checkbox" id="eHeal"> Самолечение</label></div>
     </div>
-    ${S.keenetic&&S.keenetic.available?`<label class="f">DNS туннеля для Keenetic и firc (IPv4 через запятую; пусто — по умолчанию)<input id="eDNS" class="mono"></label>
+    ${P.S.keenetic&&P.S.keenetic.available?`<label class="f">DNS туннеля для Keenetic и firc (IPv4 через запятую; пусто — по умолчанию)<input id="eDNS" class="mono"></label>
     <p class="note" style="margin:-6px 0 0">${t.ndm?`Туннель зарегистрирован в Keenetic как ${esc(t.ndm)}: прошивка и firc видят его под именем «${esc(t.name)}» и резолвят домены его групп через эти DNS.`:'Туннель не зарегистрирован в Keenetic (интеграция выключена или имя интерфейса не opkgtunN).'}</p>`:''}
     ${t.kind==='warp'?`
     <div class="sect">WARP</div>
@@ -619,15 +722,15 @@ function renderEdit(t){
   if(t.warp){
     if($('eProfile')){
       profOpts($('eProfile'),t.warp.profile,false);
-      if(!S.profiles.some(p=>p.name===t.warp.profile))$('eProfile').insertAdjacentHTML('afterbegin',`<option value="${esc(t.warp.profile)}" selected>${esc(t.warp.profile)} — устаревший</option>`);
+      if(!P.S.profiles.some(p=>p.name===t.warp.profile))$('eProfile').insertAdjacentHTML('afterbegin',`<option value="${esc(t.warp.profile)}" selected>${esc(t.warp.profile)} — устаревший</option>`);
       maskOpts($('eMask'),t.warp.mask_mode||'');
     }
     $('eEndpoint').value=t.endpoint||'';
     Object.entries(t.warp.overrides||{}).forEach(([k,v])=>addOv(k,v));
     $('eEff').textContent=Object.entries(t.effective||{}).map(([k,v])=>k+' = '+(v.length>48?v.slice(0,48)+'…':v)).join('   ')||'нет (чистый WireGuard)';
-    if($('eSig'))$('eSig').innerHTML=Object.entries(S.signatures).map(([n,v])=>`<button class="btn" style="height:28px" data-v="${esc(v)}" onclick="addOv('i1',this.dataset.v)">${esc(n)}</button>`).join('');
+    if($('eSig'))$('eSig').innerHTML=Object.entries(P.S.signatures).map(([n,v])=>`<button class="btn" style="height:28px" data-v="${esc(v)}" onclick="addOv('i1',this.dataset.v)">${esc(n)}</button>`).join('');
   }
-  editBase=editValues();
+  P.openForm(t,editValues());
 }
 function editValues(){
   const v={name:$('eName').value,mtu:+$('eMTU').value||0,monitor:$('eMon').checked,auto_heal:$('eHeal').checked};
@@ -639,52 +742,40 @@ function editValues(){
   if($('eConf')&&$('eConf').value.trim())v.config=$('eConf').value;
   return v;
 }
-// Only what the user changed since the form was opened: self-healing may have
-// replaced the endpoint, profile or mask meanwhile, and a save must not undo it.
-function editPatch(base,now){
-  const p={};
-  for(const k in now)if(JSON.stringify(now[k])!==JSON.stringify(base[k]))p[k]=now[k];
-  return p;
-}
 async function doEdit(){
-  const t=cur();if(!t)return;
-  const now=editValues(),p=editPatch(editBase,now);
-  if(!Object.keys(p).length){setMsg($('eMsg'),'Изменений нет.','o');return}
-  try{const r=await api('PATCH','/api/tunnels/'+t.id,p);
-    if(editFor===t.id)editBase=now;
-    if(r.warnings&&r.warnings.length)setMsg($('eMsg'),'Сохранено.\n'+r.warnings.join('\n'),'w');else setMsg($('eMsg'),'Сохранено и применено.','o');
-  }catch(e){setMsg($('eMsg'),e.message+((e.warnings||[]).length?'\n'+e.warnings.join('\n'):''),'e')}
+  setMsg($('eMsg'),'Сохраняю…');
+  const r=await P.save(editValues());
+  if(!r)return; // still busy with the previous one
+  if(r.here)setMsg($('eMsg'),r.text,r.cls);else toast(r.name+': '+r.text,r.cls);
   refresh();
 }
 
 /* bottom panel */
-function setBottom(x){bottomTab=x;$('btEvents').setAttribute('aria-selected',x==='events');$('btJobs').setAttribute('aria-selected',x==='jobs');$('bottom').classList.remove('collapsed');renderBottom()}
+function setBottom(x){P.bottomTab=x;$('btEvents').setAttribute('aria-selected',x==='events');$('btJobs').setAttribute('aria-selected',x==='jobs');$('bottom').classList.remove('collapsed');renderBottom()}
 function toggleBottom(){const b=$('bottom');b.classList.toggle('collapsed');localStorage.setItem('awg.bottom',b.classList.contains('collapsed')?'0':'1');$('bChev').style.transform=b.classList.contains('collapsed')?'rotate(0deg)':'rotate(180deg)'}
 if(localStorage.getItem('awg.bottom')==='0')$('bottom').classList.add('collapsed');
 $('bChev').style.transform=$('bottom').classList.contains('collapsed')?'rotate(0deg)':'rotate(180deg)';
 function renderBottom(){
-  const jobs=(S.jobs||[]).filter(j=>j.status==='running'||Date.now()-new Date(j.started)<600000);
+  const jobs=(P.S.jobs||[]).filter(j=>j.status==='running'||Date.now()-new Date(j.started)<600000);
   const running=jobs.filter(j=>j.status==='running').length;
   const bd=$('jobBadge');bd.hidden=!running;bd.textContent=running;
   const B=$('bbody');
-  if(bottomTab==='jobs'){
+  if(P.bottomTab==='jobs'){
     setHTML(B,jobs.length?`<div class="jobs">${jobs.map(jobHTML).join('')}</div>`:`<div class="log"><div class="none">Фоновых задач нет. Здесь появляется ход создания WARP: регистрация, сканирование эндпоинтов и результаты.</div></div>`);
     return;
   }
   const atBottom=B.scrollTop+B.clientHeight>=B.scrollHeight-6;
-  const ev=S.events||[];
+  const ev=P.S.events||[];
   const strip=jobs.filter(j=>j.status==='running').map(j=>{const pct=percent(j.progress);
-    return `<div class="jstrip"><b>${j.kind==='warp'?'Создание WARP':esc(j.kind)}</b><span class="pill run">${ic('spin')}выполняется</span><span class="st">${esc(j.stage)} ${progress(j.progress)}</span>${pct!=null?`<span class="bar"><i style="width:${pct}%"></i></span>`:''}<button class="btn" data-k="more-${j.id}" onclick="setBottom('jobs')">Результаты</button><button class="btn" data-k="cancel-${j.id}" onclick="cancelJob('${j.id}')">Отменить</button></div>`}).join('');
+    return `<div class="jstrip"><b>Создание WARP</b><span class="pill run">${ic('spin')}выполняется</span><span class="st">${esc(j.stage)} ${progress(j.progress)}</span>${pct!=null?`<span class="bar"><i style="width:${pct}%"></i></span>`:''}<button class="btn" data-k="more-${j.id}" onclick="setBottom('jobs')">Результаты</button><button class="btn" data-k="cancel-${j.id}" onclick="cancelJob('${j.id}')">Отменить</button></div>`}).join('');
   setHTML(B,`${strip}<div class="log" role="log">${ev.length?ev.map(e=>`<div class="ev ${esc(e.level)}"><time>${esc(hhmm(e.time))}</time><span class="tn">${esc(e.tunnel||'awg-lite')}</span><span class="m">${esc(e.msg)}</span></div>`).join(''):'<div class="none">Событий пока нет.</div>'}</div>`);
-  if(atBottom||!loaded)B.scrollTop=B.scrollHeight;
+  if(atBottom||!P.loaded)B.scrollTop=B.scrollHeight;
 }
-const percent=p=>p&&p.total?Math.round(p.done/p.total*100):null;
-const progress=p=>p&&p.total?`${p.done}/${p.total}, рабочих ${p.good}`:'';
 function jobHTML(j){
   const st=j.status==='running'?'выполняется':j.status==='done'?'готово':'ошибка';
   const pct=percent(j.progress);
   const res=(j.results||[]).slice(0,8);
-  return `<div class="job"><div class="row"><b>${j.kind==='warp'?'Создание WARP':esc(j.kind)}</b>
+  return `<div class="job"><div class="row"><b>Создание WARP</b>
     <span class="pill ${j.status==='running'?'run':j.status==='done'?'up':'error'}">${j.status==='running'?ic('spin'):'<i></i>'}${st}</span>
     <span class="st">${esc(j.stage)} ${progress(j.progress)}</span>
     ${j.status==='running'?`<button class="btn" data-k="cancel-${j.id}" onclick="cancelJob('${j.id}')">Отменить</button>`:''}</div>
@@ -696,20 +787,19 @@ function jobHTML(j){
 
 /* refresh loop */
 async function refresh(){
-  try{
-    S=await api('GET','/api/state');
-    if(!sel||!cur()){const first=[...S.tunnels].sort((a,b)=>(order[a.status]??9)-(order[b.status]??9))[0];sel=first?first.id:null}
-    $('conn').hidden=true;$('app').classList.remove('stale');
-    renderTop();renderList();renderDetail();renderBottom();loaded=true;
-  }catch(e){$('app').classList.add('stale');const c=$('conn');c.hidden=false;setHTML(c,`${ic('alert')}<div>Нет связи с awg-lite: ${e instanceof TypeError?'роутер не отвечает':esc(e.message)}. Данные на экране устарели, повтор каждые 3 с.</div>`)}
+  await P.refresh();
+  let problem=P.problem&&`Нет связи с awg-lite: ${P.problem}. Данные на экране устарели, повтор каждые 3 с.`;
+  if(!problem)try{renderTop();renderList();renderDetail();renderBottom();P.loaded=true}
+  catch(e){console.error(e);problem=`Ошибка в самой панели: ${e.message}. Обновите страницу; туннели от неё не зависят.`}
+  $('app').classList.toggle('stale',!!problem);
+  const c=$('conn');c.hidden=!problem;if(problem)setHTML(c,`${ic('alert')}<div>${esc(problem)}</div>`);
 }
-setInterval(refresh,3000);refresh();
 
 /* actions */
 async function act(fn,btn){
   if(btn)btn.classList.add('busy');
   try{const r=await fn();if(r&&r.warnings&&r.warnings.length)toast(r.warnings.join('\n'),'w')}
-  catch(e){toast(e.message+(e.warnings&&e.warnings.length?'\n'+e.warnings.join('\n'):''),'e')}
+  catch(e){toast(withWarnings(e.message,e.warnings),'e')}
   if(btn)btn.classList.remove('busy');
   refresh();
 }
@@ -718,9 +808,9 @@ const heal=(id,b)=>act(()=>api('POST',`/api/tunnels/${id}/heal`,{}),b);
 const restart=(id,b)=>act(()=>api('POST',`/api/tunnels/${id}/restart`,{}),b);
 const cancelJob=id=>act(()=>api('POST',`/api/jobs/${id}/cancel`,{}));
 let toastT;
-function toast(text,cls){const el=$('toast');clearTimeout(toastT);el.className='toast '+cls;el.innerHTML=`${ic('alert')}<div>${esc(text)}</div><button class="btn ghost icon" onclick="$('toast').hidden=true"><svg class="ic"><use href="#i-x"/></svg><span class="sr">Закрыть</span></button>`;el.hidden=false;if(cls==='w')toastT=setTimeout(()=>el.hidden=true,10000)}
+function toast(text,cls){const el=$('toast');clearTimeout(toastT);el.className='toast '+cls;el.innerHTML=`${cls==='o'?'':ic('alert')}<div>${esc(text)}</div><button class="btn ghost icon" onclick="$('toast').hidden=true"><svg class="ic"><use href="#i-x"/></svg><span class="sr">Закрыть</span></button>`;el.hidden=false;if(cls!=='e')toastT=setTimeout(()=>el.hidden=true,10000)}
 let delId=null;
-function del(id){const t=S.tunnels.find(x=>x.id===id);if(!t)return;delId=id;$('delName').textContent=t.name;$('delIface').textContent=t.iface;dDel.showModal()}
+function del(id){const t=P.S.tunnels.find(x=>x.id===id);if(!t)return;delId=id;$('delName').textContent=t.name;$('delIface').textContent=t.iface;dDel.showModal()}
 function doDel(){dDel.close();if(delId)act(()=>api('DELETE','/api/tunnels/'+delId));delId=null}
 async function exportConf(id,iface){try{const t=await api('GET',`/api/tunnels/${id}/conf`);const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([t],{type:'text/plain'}));a.download=iface+'.conf';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}catch(e){toast(e.message,'e')}}
 
@@ -733,11 +823,11 @@ async function doImport(){
     const w=(r.warnings||[]).join('\n');
     if(r.error)setMsg($('imMsg'),r.error+(w?'\n'+w:''),'e');
     else if(w)setMsg($('imMsg'),'Готово.\n'+w,'w');
-    else{dImport.close();if(r.id){sel=r.id;localStorage.setItem('awg.sel',r.id)}}
-  }catch(e){setMsg($('imMsg'),e.message+((e.warnings||[]).length?'\n'+e.warnings.join('\n'):''),'e')}
+    else{dImport.close();if(r.id)P.pick(r.id)}
+  }catch(e){setMsg($('imMsg'),withWarnings(e.message,e.warnings),'e')}
   $('imBtn').disabled=false;refresh();
 }
-function openWarp(){$('wName').value='';profOpts($('wProfile'),S.default_profile,true);maskOpts($('wMask'),'');setMsg($('wMsg'));$('wBtn').disabled=false;dWarp.showModal()}
+function openWarp(){$('wName').value='';profOpts($('wProfile'),P.S.default_profile,true);maskOpts($('wMask'),'');setMsg($('wMsg'));$('wBtn').disabled=false;dWarp.showModal()}
 async function doWarp(){
   $('wBtn').disabled=true;
   try{await api('POST','/api/warp',{name:$('wName').value,profile:$('wProfile').value,mask_mode:$('wMask').value});
@@ -745,40 +835,37 @@ async function doWarp(){
   }catch(e){setMsg($('wMsg'),e.message,'e');$('wBtn').disabled=false}
   refresh();
 }
-const setMap={sInterval:'interval_sec',sRTT:'rtt_max_ms',sFactor:'rtt_factor',sLoss:'loss_max_pct',sHS:'handshake_max_sec',sFail:'fail_count',sCool:'cooldown_sec',sTarget:'probe_target',sCount:'probe_count',sPer:'scan_per_pool',sConc:'scan_concurrency',sTO:'scan_timeout_ms',sMark:'fwmark',sLogKB:'log_max_kb',sLogFiles:'log_files',sEvMax:'events_max',sListen:'listen',sProxy:'api_proxy',sAIf:'api_iface'};
 function openSettings(){fillSettings();setMsg($('sMsg'));dSet.showModal()}
 function fillSettings(){
-  const s=S.settings;
-  for(const[i,k]of Object.entries(setMap)){const el=$(i),l=S.limits[k];el.value=s[k]??'';if(l){el.min=l.min;el.max=l.max;el.placeholder=l.default}}
-  $('sExt').checked=s.scan_extended_ports;$('sRereg').checked=s.reregister;$('sNoFrag').checked=s.api_no_fragment;
-  const K=S.keenetic||{};$('sKn').checked=!s.keenetic_off;$('sKn').disabled=!K.available;
+  const s=P.S.settings;
+  for(const[id,key,type]of SETTINGS){
+    const el=$(id),l=P.S.limits[key],shown=FIELD[type].show(s[key]);
+    if(el.type==='checkbox')el.checked=shown;else el.value=shown;
+    if(l){el.min=l.min;el.max=l.max;el.placeholder=l.default}
+  }
+  const K=P.S.keenetic||{};$('sKn').disabled=!K.available;
   $('sKnNote').textContent=K.available?'Туннель получает интерфейс OpkgTunN с именем, адресом и DNS: его видят веб-интерфейс Keenetic, политики маршрутизации и firc (имя туннеля вместо awgN, DNS групп через туннель). Применяется после перезапуска сервиса.':'RCI Keenetic недоступен: регистрация работает только на роутере Keenetic.';
-  $('sProf').innerHTML=S.profiles.map(p=>`<label class="check"><input type="checkbox" value="${esc(p.name)}" ${(s.rotate_profiles||[]).includes(p.name)?'checked':''}> <span class="mono" style="font-size:12.5px">${esc(p.name)}</span></label>`).join('');
-  $('sMask').value=((s.mask_domains&&s.mask_domains.length)?s.mask_domains:(S.mask_default||[])).join('\n');maskNote();
+  $('sProf').innerHTML=P.S.profiles.map(p=>`<label class="check"><input type="checkbox" value="${esc(p.name)}" ${(s.rotate_profiles||[]).includes(p.name)?'checked':''}> <span class="mono" style="font-size:12.5px">${esc(p.name)}</span></label>`).join('');
+  if(!$('sMask').value)$('sMask').value=FIELD.lines.show(P.S.mask_default);maskNote();
   logNote();
 }
 function kb(n){return n>=1024?(n/1024).toLocaleString('ru',{maximumFractionDigits:1})+' МБ':Math.round(n)+' КБ'}
-// what the router will make of a number typed into a settings field
-function within(key,v){const l=S.limits[key];return Math.min(l.max,Math.max(l.min,+v||l.default))}
 function logNote(){
-  const k=within('log_max_kb',$('sLogKB').value),f=within('log_files',$('sLogFiles').value),L=S.log||{};
+  const k=within(P.S.limits.log_max_kb,$('sLogKB').value),f=within(P.S.limits.log_files,$('sLogFiles').value),L=P.S.log||{};
   $('sLogNote').textContent=(L.path?`Лог: ${L.path}, сейчас ${kb((L.bytes||0)/1024)}. `:'Лог пишется в stdout (файл не задан). ')+`Когда файл дорастает до ${kb(k)}, он уходит в архив (.1, .2…), а самый старый удаляется: на флеше не больше ${kb(k*f)}. События панели хранятся в памяти, старые вытесняются.`}
 function maskNote(){const n=$('sMask').value.split('\n').filter(x=>x.trim()).length;
   $('sMaskNote').textContent=`${n} ${PR.select(n)==='one'?'домен':PR.select(n)==='few'?'домена':'доменов'}. Профили awg3.0 и 3.1 (и режим маски «QUIC») кладут в I1 настоящий QUIC Initial с SNI одного из них; сканер пробует разные домены и запоминает рабочий. Пустое поле — встроенный список.`}
-// An empty number means "the default", which the router fills in for null.
-const num=el=>el.value.trim()===''?null:+el.value;
 async function doSettings(){
-  const s={...S.settings};
-  for(const[i,k]of Object.entries(setMap)){const el=$(i);s[k]=el.type==='number'?num(el):el.value.trim()}
-  s.scan_extended_ports=$('sExt').checked;s.reregister=$('sRereg').checked;s.api_no_fragment=$('sNoFrag').checked;
-  if(!$('sKn').disabled)s.keenetic_off=!$('sKn').checked;
+  const s={...P.S.settings};
+  for(const[id,key,type]of SETTINGS){const el=$(id);s[key]=FIELD[type].read(el.type==='checkbox'?el.checked:el.value)}
   s.rotate_profiles=[...$('sProf').querySelectorAll('input:checked')].map(i=>i.value);
-  s.mask_domains=$('sMask').value.split('\n').map(x=>x.trim()).filter(Boolean);
   try{const r=await api('PUT','/api/settings',s);
     await refresh();
-    if(r.warnings&&r.warnings.length){fillSettings();setMsg($('sMsg'),'Сохранено.\n'+r.warnings.join('\n'),'w')}else dSet.close();
+    if(r.warnings&&r.warnings.length){fillSettings();setMsg($('sMsg'),withWarnings('Сохранено.',r.warnings),'w')}else dSet.close();
   }catch(e){setMsg($('sMsg'),e.message,'e')}
 }
+
+setInterval(refresh,3000);refresh();
 </script>
 </body>
 </html>

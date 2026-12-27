@@ -69,7 +69,7 @@ func (t *Tun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 
 func (t *Tun) Write(bufs [][]byte, offset int) (int, error) {
 	for _, b := range bufs {
-		if _, id, seq, ok := pkt.ParseEchoReply(b[offset:], true); ok {
+		if _, id, seq, ok := pkt.ParseEchoReply(b[offset:]); ok {
 			key := uint32(id)<<16 | uint32(seq)
 			t.mu.Lock()
 			if ch, ok := t.waiters[key]; ok {

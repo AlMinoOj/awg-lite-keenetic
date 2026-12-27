@@ -59,14 +59,56 @@ check_sum() { # dir file
 
 uninstall() {
 	[ -x "$INIT" ] && "$INIT" stop
-	rm -f "$INIT" "$BIN" "$BIN.new"
+	rm -f "$INIT" "$BIN" "$BIN.new" "$BIN.old" "$BIN.init"
 	say "удалён. Туннели и настройки остались в $DATA"
+}
+
+# The working version is set aside until the new one has started, and comes back
+# whatever goes wrong before that, be it a full disk or a lost SSH session.
+# A hard link takes no space, and $BIN is never missing.
+keep_old() {
+	[ -f "$BIN" ] && [ -f "$INIT" ] || return 0
+	{ ln "$BIN" "$BIN.old" 2>/dev/null || cp -p "$BIN" "$BIN.old"; } && cp -p "$INIT" "$BIN.init" && return 0
+	rm -f "$BIN.old" "$BIN.init"
+	die "не удалось сохранить прежнюю версию, она продолжает работать (свободно ли место в /opt?)"
+}
+
+bring_back() {
+	[ -f "$BIN.old" ] && [ -f "$BIN.init" ] || return 0
+	"$INIT" stop >/dev/null 2>&1
+	mv -f "$BIN.old" "$BIN" && mv -f "$BIN.init" "$INIT" && "$INIT" start && say "возвращена прежняя версия"
+}
+
+# an update that was cut off, say, by a power failure: if what it left does not
+# run, the version before it does
+finish_last() {
+	if [ -f "$BIN.old" ] && ! "$INIT" status >/dev/null 2>&1; then bring_back; fi
+	rm -f "$BIN.new" "$BIN.old" "$BIN.init"
+}
+
+cleanup() {
+	trap - EXIT
+	[ -z "$TMP" ] || rm -rf "$TMP"
+	rm -f "$BIN.new"
+	[ -z "$swapping" ] || bring_back
+}
+
+panel_address() {
+	listen=$("$BIN" -panel 2>/dev/null) || listen=:2223 # older versions cannot tell
+	host=${listen%:*}
+	case "$host" in
+		""|0.0.0.0|"[::]") host=$(ip -4 addr show br0 2>/dev/null | awk '/inet /{ sub(/\/.*/, "", $2); print $2; exit }') ;;
+	esac
+	echo "${host:-<IP роутера>}:${listen##*:}"
 }
 
 install_awg() {
 	arch=$(detect_arch) || die "неподдерживаемая архитектура: $(uname -m)"
 	file=awg-lite-linux-$arch
-	rm -f "$BIN.new"
+	TMP= swapping=
+	finish_last
+	trap cleanup EXIT
+	trap 'exit 1' HUP INT TERM
 
 	here=
 	case "$0" in
@@ -85,8 +127,6 @@ install_awg() {
 			url=https://github.com/$REPO/releases/latest/download
 		fi
 		TMP=$(mktemp -d /tmp/awg-lite.XXXXXX) || die "не удалось создать временную папку"
-		trap 'rm -rf "$TMP"' EXIT
-		trap 'exit 1' INT TERM
 		say "загрузка ($arch)…"
 		for f in SHA256SUMS "$file.gz" S99awg-lite; do
 			fetch "$url/$f" "$TMP/$f" || die "не удалось скачать $url/$f"
@@ -101,16 +141,19 @@ install_awg() {
 	chmod 755 "$BIN.new"
 	ver=$("$BIN.new" -version 2>&1) || { rm -f "$BIN.new"; die "бинарник не запускается на этом роутере: $ver"; }
 
-	[ -x "$INIT" ] && "$INIT" stop
 	mkdir -p "$DATA" /opt/etc/init.d
+	keep_old
+	swapping=1
+	[ -x "$INIT" ] && "$INIT" stop
 	mv -f "$BIN.new" "$BIN" || die "не удалось заменить $BIN"
-	cp "$init" "$INIT" && chmod 755 "$INIT" || die "не удалось записать $INIT"
-	"$INIT" start || exit 1
+	cp "$init" "$INIT" && chmod 755 "$INIT" || die "не удалось записать $INIT (свободно ли место в /opt?)"
+	"$INIT" start && sleep 2 && "$INIT" status >/dev/null || die "$ver не запустилась. Подробности: /opt/var/log/awg-lite.out"
+	swapping=
+	rm -f "$BIN.old" "$BIN.init"
 
-	ip=$(ip -4 addr show br0 2>/dev/null | awk '/inet /{ sub(/\/.*/, "", $2); print $2; exit }')
 	echo
 	say "готово, $ver"
-	say "панель: http://${ip:-<IP роутера>}:2223"
+	say "панель: http://$(panel_address)"
 	say "управление: $INIT {start|stop|restart|status|log}"
 }
 

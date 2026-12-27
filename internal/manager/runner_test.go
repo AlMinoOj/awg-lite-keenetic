@@ -1,10 +1,10 @@
 package manager
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"net"
+	"maps"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -271,8 +271,8 @@ func TestReplaceImportedConfig(t *testing.T) {
 // The same life cycle on real AmneziaWG devices.
 func TestRealDevice(t *testing.T) {
 	m, _ := newWorld(t)
-	m.net.open = func(ctx context.Context, iface string, cfg *awgconf.Config, fwmark uint32) (device, error) {
-		return engine.Open(ctx, iface, memtun.New(1280), cfg, fwmark, nil, true)
+	m.net.open = func(iface string, cfg *awgconf.Config, fwmark uint32, eps map[int]string) (device, error) {
+		return engine.Open(iface, memtun.New(1280), cfg, fwmark, eps, true)
 	}
 	started(t, m)
 	ep := epUser
@@ -316,33 +316,6 @@ func TestStartAll(t *testing.T) {
 	})
 }
 
-func TestListenAddressIsTried(t *testing.T) {
-	m, _ := newWorld(t)
-	busy, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer busy.Close()
-	// the panel had to open somewhere else than the settings say
-	own, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer own.Close()
-	m.PanelOpened(own.Addr().String())
-	s := m.st.Settings()
-	for _, bad := range []string{busy.Addr().String(), "192.0.2.1:2223", "192.0.2.1:2299"} {
-		s.Listen = bad
-		if _, err := m.ChangeSettings(s); err == nil || m.st.Settings().Listen != ":2223" {
-			t.Errorf("%s: err %v, saved %s", bad, err, m.st.Settings().Listen)
-		}
-	}
-	s.Listen = own.Addr().String() // so its own port is not "busy"
-	if warns, err := m.ChangeSettings(s); err != nil || len(warns) == 0 {
-		t.Fatalf("%v %v", warns, err)
-	}
-}
-
 func TestChangeSettings(t *testing.T) {
 	m, _ := newWorld(t)
 	s := store.Defaults()
@@ -358,5 +331,158 @@ func TestChangeSettings(t *testing.T) {
 	s.LossMaxPct = 40
 	if _, err := m.ChangeSettings(s); err == nil || m.st.Settings().LossMaxPct != 1 {
 		t.Fatalf("err %v, loss %d", err, m.st.Settings().LossMaxPct)
+	}
+}
+
+// A config the library would refuse must not be saved, nor touch the tunnel.
+func TestImpossibleConfigIsRefused(t *testing.T) {
+	m, w := newWorld(t)
+	started(t, m)
+	before, applies := stored(t, m), w.dev("awg0").applies
+	for _, ov := range []map[string]string{{"jmin": "900", "jmax": "90"}, {"i1": "<nope>"}, {"jc": "4294967295"}} {
+		if _, err := m.Update("t1", TunnelPatch{Overrides: ov}); err == nil || w.dev("awg0").applies != applies {
+			t.Errorf("%v: err %v, applied %v", ov, err, w.dev("awg0").applies != applies)
+		}
+	}
+	if after := stored(t, m); !maps.Equal(after.Warp.Overrides, before.Warp.Overrides) {
+		t.Fatalf("saved: %v", after.Warp.Overrides)
+	}
+	cfg, _ := EffectiveConfig(before)
+	cfg.Interface.AWG["jmin"], cfg.Interface.AWG["jmax"] = "900", "90"
+	if _, _, err := m.Import("bad", cfg.Render()); err == nil || len(m.st.Tunnels()) != 1 {
+		t.Fatalf("imported: %v", err)
+	}
+}
+
+// Nothing is called working before something has been measured.
+func TestStatusIsHonest(t *testing.T) {
+	m, w := newWorld(t)
+	m.time.grace = 50 * time.Millisecond
+	dead := func(*awgconf.Config, int) bool { return false }
+	w.passes = dead
+	tun := putWarp(t, m, true)
+	tun.Monitor = false
+	if err := m.st.PutTunnel(tun); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start("t1"); err != nil {
+		t.Fatal(err)
+	}
+	if s := view(m).Status; s != "connecting" {
+		t.Fatalf("right after the start: %q", s)
+	}
+	eventually(t, m, "the ports are tried", func() bool { return logged(m, "нет рукопожатия") == 1 })
+	time.Sleep(20 * time.Millisecond)
+	if s := view(m).Status; s != "connecting" {
+		t.Fatalf("a dead server: %q", s)
+	}
+	w.set(func() { w.passes = always })
+	if err := m.Restart("t1"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, m, "a handshake, but no checks", func() bool { return view(m).Status == "unchecked" })
+	on := true
+	if _, err := m.Update("t1", TunnelPatch{Monitor: &on}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, m, "checked", func() bool { return view(m).Status == "up" })
+}
+
+func TestUnsavedDeleteKeepsTunnel(t *testing.T) {
+	m, w := newWorld(t)
+	started(t, m)
+	if err := os.Mkdir(w.state+".tmp", 0o700); err != nil { // in the way of every save
+		t.Fatal(err)
+	}
+	if err := m.Delete("t1"); err == nil {
+		t.Fatal("no error")
+	}
+	if w.dev("awg0").w == nil || view(m).Status == "starting" || logged(m, "удалён") != 0 {
+		t.Fatalf("status %q\n%v", view(m).Status, messages(m))
+	}
+	if err := os.Remove(w.state + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Delete("t1"); err != nil || w.dev("awg0").w != nil || logged(m, "туннель удалён") != 1 {
+		t.Fatalf("%v\n%v", err, messages(m))
+	}
+}
+
+// Without DNS a lookup takes many seconds. It must hold up neither the other
+// tunnels nor the switch.
+func TestSlowDNSHoldsUpNobody(t *testing.T) {
+	m, w := newWorld(t)
+	w.slowDNS = "slow."
+	slow := putWarp(t, m, true)
+	slow.Warp.Endpoint = "slow.example:500"
+	if err := m.st.PutTunnel(slow); err != nil {
+		t.Fatal(err)
+	}
+	other := putWarp(t, m, true)
+	other.ID, other.Iface = "t2", "awg2"
+	if err := m.st.PutTunnel(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.st.PutTunnel(slow); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { m.StartAll(); close(done) }()
+	eventually(t, m, "the other tunnel starts", func() bool { return w.dev("awg2").w != nil })
+	if s := view(m).Status; s != "starting" {
+		t.Fatalf("status %q", s)
+	}
+	began := time.Now()
+	if err := m.SetEnabled("t1", false); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if d := time.Since(began); d > 2*time.Second || view(m).Status != "down" {
+		t.Fatalf("took %v, status %q", d, view(m).Status)
+	}
+	if logged(m, "прервано") != 0 {
+		t.Fatalf("%v", messages(m))
+	}
+	// the same for an edit: it says that it was not saved
+	if err := m.Start("t2"); err != nil {
+		t.Fatal(err)
+	}
+	ep, errs := "slow.example:501", make(chan error)
+	go func() { _, err := m.Update("t2", TunnelPatch{Endpoint: &ep}); errs <- err }()
+	r, _ := m.runner("t2")
+	eventually(t, m, "the edit waits", func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.cut != nil })
+	if err := m.Delete("t2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errs; !errors.Is(err, errSuperseded) || !strings.Contains(err.Error(), "не сохранены") {
+		t.Fatal(err)
+	}
+}
+
+// A router without a battery sets its clock some time after booting.
+func TestHandshakeAgeSurvivesClockJump(t *testing.T) {
+	start := time.Now()
+	s := &session{started: start}
+	at := func(d time.Duration) time.Time { return start.Add(d) } // monotonic
+	hs := func(d time.Duration) time.Time { return at(d).Round(0) }
+	jump := 20 * 365 * 24 * time.Hour
+	if age, never := s.handshakeAge(time.Time{}, at(5*time.Second)); !never || age != 5*time.Second {
+		t.Fatalf("%v %v", age, never)
+	}
+	if age, never := s.handshakeAge(hs(8*time.Second), at(10*time.Second)); never || age != 2*time.Second {
+		t.Fatalf("an ordinary one: %v %v", age, never)
+	}
+	if age, _ := s.handshakeAge(hs(8*time.Second), at(200*time.Second)); age != 192*time.Second {
+		t.Fatalf("getting old: %v", age)
+	}
+	// as if the clock had been years behind when it happened, then years ahead
+	if age, _ := s.handshakeAge(hs(203*time.Second-jump), at(205*time.Second)); age != 5*time.Second {
+		t.Fatalf("a fresh one looks %v old", age)
+	}
+	if age, _ := s.handshakeAge(hs(208*time.Second+jump), at(210*time.Second)); age != 0 {
+		t.Fatalf("%v", age)
+	}
+	if age, _ := s.handshakeAge(hs(208*time.Second+jump), at(400*time.Second)); age != 190*time.Second {
+		t.Fatalf("must still grow old: %v", age)
 	}
 }

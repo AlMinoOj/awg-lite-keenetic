@@ -46,16 +46,16 @@ func newLogger(name string) *device.Logger {
 
 // Open starts a device on the given TUN and applies cfg. quiet devices
 // (scanner probes) get no logs and the low-memory LiteBind.
-func Open(ctx context.Context, name string, t tun.Device, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string, quiet bool) (*Device, error) {
+func Open(name string, t tun.Device, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string, quiet bool) (*Device, error) {
 	var bind conn.Bind = conn.NewDefaultBind()
 	if quiet {
 		bind = NewLiteBind()
 	}
-	return OpenBind(ctx, name, t, bind, cfg, fwmark, endpoints, quiet)
+	return OpenBind(name, t, bind, cfg, fwmark, endpoints, quiet)
 }
 
 // OpenBind is Open with an explicit UDP bind.
-func OpenBind(ctx context.Context, name string, t tun.Device, bind conn.Bind, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string, quiet bool) (*Device, error) {
+func OpenBind(name string, t tun.Device, bind conn.Bind, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string, quiet bool) (*Device, error) {
 	var logger *device.Logger
 	if quiet {
 		logger = &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf}
@@ -71,7 +71,7 @@ func OpenBind(ctx context.Context, name string, t tun.Device, bind conn.Bind, cf
 	} else {
 		d.dev = newDevice(t, bind, logger)
 	}
-	if err := d.Apply(ctx, cfg, fwmark, endpoints); err != nil {
+	if err := d.Apply(cfg, fwmark, endpoints); err != nil {
 		d.Close()
 		return nil, err
 	}
@@ -83,29 +83,19 @@ func OpenBind(ctx context.Context, name string, t tun.Device, bind conn.Bind, cf
 }
 
 // Apply replaces the whole device config (params + peers) without touching the
-// TUN interface. endpoints overrides peer endpoints (index → ip:port); missing
-// ones are resolved from cfg.
-func (d *Device) Apply(ctx context.Context, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string) error {
+// TUN interface. endpoints are the peers' resolved addresses (index → ip:port),
+// see ResolveEndpoints: Apply itself never waits for DNS.
+func (d *Device) Apply(cfg *awgconf.Config, fwmark uint32, endpoints map[int]string) error {
+	for i, p := range cfg.Peers {
+		if p.Endpoint != "" && endpoints[i] == "" {
+			return fmt.Errorf("адрес эндпоинта %s неизвестен", p.Endpoint)
+		}
+	}
 	devPart, err := cfg.DeviceUAPI(fwmark)
 	if err != nil {
 		return err
 	}
-	eps := map[int]string{}
-	for i, p := range cfg.Peers {
-		if ep, ok := endpoints[i]; ok && ep != "" {
-			eps[i] = ep
-			continue
-		}
-		if p.Endpoint == "" {
-			continue
-		}
-		r, err := ResolveEndpoint(ctx, p.Endpoint)
-		if err != nil {
-			return fmt.Errorf("endpoint %s: %w", p.Endpoint, err)
-		}
-		eps[i] = r
-	}
-	peerPart, err := cfg.PeerUAPI(eps)
+	peerPart, err := cfg.PeerUAPI(endpoints)
 	if err != nil {
 		return err
 	}
@@ -272,18 +262,26 @@ func LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
 
 // ResolveEndpoint turns host:port into ip:port (IPv4).
 func ResolveEndpoint(ctx context.Context, ep string) (string, error) {
-	host, port, err := net.SplitHostPort(ep)
+	host, port, err := splitEndpoint(ep)
 	if err != nil {
 		return "", err
-	}
-	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-		return "", fmt.Errorf("неверный порт %q", port)
 	}
 	ips, err := LookupIPv4(ctx, host)
 	if err != nil {
 		return "", err
 	}
 	return net.JoinHostPort(ips[0].String(), port), nil
+}
+
+func splitEndpoint(ep string) (host, port string, err error) {
+	host, port, err = net.SplitHostPort(ep)
+	if err != nil || host == "" {
+		return "", "", errors.New("нужен вид адрес:порт")
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return "", "", fmt.Errorf("неверный порт %q", port)
+	}
+	return host, port, nil
 }
 
 // ResolveEndpoints resolves the endpoint of every peer, for Apply.

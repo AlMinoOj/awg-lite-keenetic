@@ -31,7 +31,6 @@ type Account struct {
 	ID         string    `json:"id"`
 	Token      string    `json:"token"`
 	PrivateKey string    `json:"private_key"`
-	PublicKey  string    `json:"public_key"`
 	PeerKey    string    `json:"peer_key"`
 	AddrV4     string    `json:"addr_v4"`
 	Created    time.Time `json:"created"`
@@ -84,11 +83,8 @@ type regResponse struct {
 	} `json:"errors"`
 }
 
-// Register creates a new WARP account. client may be nil (default client).
+// Register creates a new WARP account.
 func Register(ctx context.Context, client *http.Client) (*Account, error) {
-	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
-	}
 	priv, pub, err := GenKey()
 	if err != nil {
 		return nil, err
@@ -105,7 +101,7 @@ func Register(ctx context.Context, client *http.Client) (*Account, error) {
 	if err := call(ctx, client, http.MethodPost, apiBase+"/reg", "", body, &rr); err != nil {
 		return nil, fmt.Errorf("регистрация WARP: %w", err)
 	}
-	acc := &Account{PrivateKey: priv, PublicKey: pub, Created: time.Now()}
+	acc := &Account{PrivateKey: priv, Created: time.Now()}
 	if rr.Result != nil {
 		acc.ID, acc.Token = rr.Result.ID, rr.Result.Token
 		if len(rr.Result.Config.Peers) > 0 {

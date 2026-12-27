@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"awg-lite/internal/access"
 	"awg-lite/internal/manager"
 	"awg-lite/internal/store"
 	"awg-lite/internal/warp"
@@ -22,9 +23,10 @@ func newHandler(t *testing.T) (*store.Store, func(method, path, body string) (in
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := Handler(manager.New(context.Background(), st))
+	h := Handler(manager.New(context.Background(), st), access.New(":2223", ":2223", func() []string { return st.Settings().PanelNames }, nil))
 	return st, func(method, path, body string) (int, string) {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Host = "192.168.1.1:2223"
 		r.Header.Set("X-Awg-Lite", "1")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
@@ -53,6 +55,18 @@ func TestSettings(t *testing.T) {
 	}
 	if c, body := put("loss_max_pct", nil); c != http.StatusOK || st.Settings().LossMaxPct != 30 || strings.Contains(body, "порог") {
 		t.Fatalf("an empty field: code %d, loss %d, %s", c, st.Settings().LossMaxPct, body)
+	}
+	if c, body := put("interval_sec", 2.5); c != http.StatusBadRequest || !strings.Contains(body, "интервал проверки: нужно целое число") {
+		t.Fatalf("a fraction: code %d, %s", c, body)
+	}
+	if c, body := call("PATCH", "/api/tunnels/x", `{"mtu":1280.5}`); c != http.StatusBadRequest || !strings.Contains(body, "mtu: нужно целое число") {
+		t.Fatalf("a fraction: code %d, %s", c, body)
+	}
+	if c, body := put("listen", "192.0.2.1:2223"); c != http.StatusBadRequest || st.Settings().Listen != ":2223" || !strings.Contains(body, "не подходит") {
+		t.Fatalf("an address of another machine: code %d, saved %s, %s", c, st.Settings().Listen, body)
+	}
+	if c, _ := put("panel_names", []string{" https://AWG.Example.org:8443/x ", "awg.example.org", ""}); c != http.StatusOK || !slices.Equal(st.Settings().PanelNames, []string{"awg.example.org"}) {
+		t.Fatalf("code %d, names %v", c, st.Settings().PanelNames)
 	}
 }
 
@@ -97,7 +111,7 @@ func TestStateShape(t *testing.T) {
 		t.Fatalf("%v", w)
 	}
 	for key, l := range s.Limits {
-		if _, ok := s.Settings[key]; !ok || l.Min > l.Default || l.Default > l.Max {
+		if _, ok := s.Settings[key]; !ok || l.Min > l.Default || l.Default > l.Max || l.Min > l.Zero || l.Zero > l.Max {
 			t.Errorf("limit %s: %+v, setting exists: %v", key, l, ok)
 		}
 	}

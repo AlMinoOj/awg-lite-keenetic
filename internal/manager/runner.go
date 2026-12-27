@@ -21,7 +21,7 @@ type device interface {
 	LastHandshake() time.Time
 	Stats() ([]engine.PeerStats, error)
 	// Apply replaces the config; endpoints are the resolved peer addresses.
-	Apply(ctx context.Context, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string) error
+	Apply(cfg *awgconf.Config, fwmark uint32, endpoints map[int]string) error
 	// Rebind moves the device to a new random local port.
 	Rebind() error
 	Close()
@@ -30,9 +30,11 @@ type device interface {
 // network is everything the manager does to the router's network, apart from
 // pings and WARP searches. Tests replace it.
 type network struct {
-	// open creates a tunnel's interface and brings its device up.
-	open func(ctx context.Context, iface string, cfg *awgconf.Config, fwmark uint32) (device, error)
-	// resolve looks up the peer endpoints. It may take many seconds.
+	// open creates a tunnel's interface and brings its device up. endpoints
+	// are the resolved peer addresses.
+	open func(iface string, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string) (device, error)
+	// resolve looks up the peer endpoints. It may take many seconds; nothing
+	// else here waits for DNS.
 	resolve  func(ctx context.Context, cfg *awgconf.Config) (map[int]string, error)
 	setAddrs func(iface string, addrs []netip.Prefix) error
 	exists   func(iface string) bool
@@ -40,12 +42,12 @@ type network struct {
 
 var routerNetwork = network{open: openKernel, resolve: engine.ResolveEndpoints, setAddrs: engine.SetAddrs, exists: engine.InterfaceExists}
 
-func openKernel(ctx context.Context, iface string, cfg *awgconf.Config, fwmark uint32) (device, error) {
+func openKernel(iface string, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string) (device, error) {
 	tdev, err := engine.CreateKernelTun(iface, mtuOf(cfg), addrsOf(cfg))
 	if err != nil {
 		return nil, err
 	}
-	dev, err := engine.Open(ctx, iface, tdev, cfg, fwmark, nil, false)
+	dev, err := engine.Open(iface, tdev, cfg, fwmark, endpoints, false)
 	if err != nil {
 		return nil, err
 	}
@@ -78,8 +80,10 @@ type runner struct {
 	// getting op.
 	op sync.Mutex
 
-	mu  sync.Mutex // guards cur and the fields of the session it points to
-	cur *session   // nil: stopped
+	mu     sync.Mutex // guards the fields below and those of the session
+	cur    *session   // nil: stopped
+	cut    func()     // ends the wait of the command that holds op, see takeOver
+	urgent int        // commands in takeOver
 }
 
 // session is one run of a tunnel, from a start to the next stop.
@@ -89,14 +93,70 @@ type session struct {
 	cancel  context.CancelFunc
 	started time.Time
 
-	status string // up, degraded, healing, error
+	// status is connecting, up, degraded, healing or error. "connecting" means
+	// that nothing has been measured yet; see fill for what the panel shows.
+	status string
 	err    string
 	stage  string // of the current healing
 	health health.Health
 	work   *work
 	edits  int // how many times the connection was replaced
 
-	stale bool // guarded by op: the device refused the stored config
+	// guarded by op
+	stale      bool // the device refused the stored config
+	registered bool // started with the firmware's help
+
+	// of the watching goroutine
+	hs, hsSeen, hsBefore, looked time.Time // see handshakeAge
+}
+
+const connecting = "connecting"
+
+var errSuperseded = errors.New("прервано следующей командой")
+
+// takeOver gets op for a command that makes the running one pointless, such as
+// switching off a tunnel that is still being started. It ends that command's
+// wait for DNS or the firmware instead of sitting it out.
+func (r *runner) takeOver() {
+	r.mu.Lock()
+	r.urgent++
+	if r.cut != nil {
+		r.cut()
+	}
+	r.mu.Unlock()
+	r.op.Lock()
+	r.mu.Lock()
+	r.urgent--
+	r.mu.Unlock()
+}
+
+// waiting returns the context for a wait while holding op. It ends when
+// another command wants to take over. done must be called after the wait.
+func (r *runner) waiting() (ctx context.Context, done func()) {
+	ctx, cancel := context.WithCancel(r.m.ctx)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.urgent > 0 {
+		cancel()
+	}
+	r.cut = cancel
+	return ctx, func() {
+		r.mu.Lock()
+		r.cut = nil
+		r.mu.Unlock()
+		cancel()
+	}
+}
+
+// resolve looks up the peers of cfg. It needs op.
+func (r *runner) resolve(cfg *awgconf.Config) (map[int]string, error) {
+	ctx, done := r.waiting()
+	defer done()
+	eps, err := r.m.net.resolve(ctx, cfg)
+	if err != nil && ctx.Err() != nil {
+		return nil, errSuperseded
+	}
+	return eps, err
 }
 
 // Start brings the tunnel up.
@@ -120,7 +180,7 @@ func (r *runner) StartFirst() error {
 
 // Restart recreates the interface.
 func (r *runner) Restart() error {
-	r.op.Lock()
+	r.takeOver()
 	defer r.op.Unlock()
 	t, ok := r.m.st.Tunnel(r.id)
 	if !ok {
@@ -134,14 +194,14 @@ func (r *runner) Restart() error {
 
 // Stop takes the tunnel down until the next start.
 func (r *runner) Stop() {
-	r.op.Lock()
+	r.takeOver()
 	defer r.op.Unlock()
 	r.stop()
 }
 
 // SetEnabled remembers whether the tunnel should run, and starts or stops it.
 func (r *runner) SetEnabled(on bool) error {
-	r.op.Lock()
+	r.takeOver()
 	defer r.op.Unlock()
 	t, ok := r.m.st.Tunnel(r.id)
 	if !ok {
@@ -162,13 +222,18 @@ func (r *runner) SetEnabled(on bool) error {
 	return nil
 }
 
-// Delete stops the tunnel and forgets it.
+// Delete forgets the tunnel and takes it down. If it cannot be forgotten, it
+// goes on running.
 func (r *runner) Delete() error {
-	r.op.Lock()
+	r.takeOver()
 	defer r.op.Unlock()
 	t, ok := r.m.st.Tunnel(r.id)
 	if !ok {
 		return errNoTunnel
+	}
+	defer r.m.hold(t.Iface)() // until the interface is gone too
+	if err := r.m.st.DeleteTunnel(r.id); err != nil {
+		return err
 	}
 	r.stop()
 	if removed, err := r.m.kn.Remove(r.m.ctx, t.Iface); err != nil {
@@ -177,7 +242,18 @@ func (r *runner) Delete() error {
 		r.m.logf(t.Name, "info", "интерфейс %s удалён из Keenetic", t.Iface)
 	}
 	r.m.logf(t.Name, "info", "туннель удалён")
-	return r.m.st.DeleteTunnel(r.id)
+	return nil
+}
+
+// Reregister starts the tunnel again if it had to start without the firmware,
+// which has turned up since.
+func (r *runner) Reregister() error {
+	r.op.Lock()
+	defer r.op.Unlock()
+	if s := r.session(); s == nil || s.registered || r.m.ctx.Err() != nil {
+		return nil
+	}
+	return r.start(0)
 }
 
 // Update edits the tunnel and reconnects it if its connection changed.
@@ -193,13 +269,18 @@ func (r *runner) Update(p TunnelPatch) ([]string, error) {
 		return warns, err
 	}
 	cfg, cfgErr := EffectiveConfig(t)
+	if ch.wire {
+		if err := engine.Check(cfg); err != nil {
+			return warns, notSaved(err)
+		}
+	}
 	if s := r.session(); cfgErr == nil && s != nil && s.stale {
 		ch.wire, ch.search = true, true // saved before, but never reached the device
 	}
 	var eps map[int]string
-	if ch.wire { // nothing is saved that the device could not be given
-		if eps, err = r.m.net.resolve(r.m.ctx, cfg); err != nil {
-			return warns, fmt.Errorf("%w; изменения не сохранены", err)
+	if ch.wire {
+		if eps, err = r.resolve(cfg); err != nil {
+			return warns, notSaved(err)
 		}
 	}
 	if err := r.m.st.PutTunnel(t); err != nil {
@@ -221,6 +302,10 @@ func (r *runner) Update(p TunnelPatch) ([]string, error) {
 		}
 	}
 	return warns, nil
+}
+
+func notSaved(err error) error {
+	return fmt.Errorf("%w; изменения не сохранены", err)
 }
 
 // Heal looks for a replacement connection now.
@@ -251,9 +336,18 @@ func (r *runner) fill(v *TunnelView) {
 	v.Status, v.Error, v.HealStage = s.status, s.err, s.stage
 	v.Samples, v.Baseline, v.Fails = s.health.History()
 	r.mu.Unlock()
-	if s.dev != nil {
-		v.Uptime = time.Since(s.started).Seconds()
-		v.Peers, _ = s.dev.Stats()
+	if s.dev == nil {
+		return
+	}
+	v.Uptime = time.Since(s.started).Seconds()
+	v.Peers, _ = s.dev.Stats()
+	// a handshake is all that is known until the first check, and the last
+	// thing known about a tunnel nobody checks
+	if v.Status == connecting && !s.dev.LastHandshake().IsZero() {
+		v.Status = "up"
+		if !v.Monitor {
+			v.Status = "unchecked"
+		}
 	}
 }
 
@@ -289,7 +383,7 @@ func (r *runner) start(attempt int) error {
 		return errNoTunnel
 	}
 	r.stop()
-	s := &session{started: time.Now(), status: "up"}
+	s := &session{started: time.Now(), status: connecting}
 	s.ctx, s.cancel = context.WithCancel(m.ctx)
 	cfg, err := EffectiveConfig(t)
 	if err != nil { // another attempt would not help
@@ -298,14 +392,7 @@ func (r *runner) start(attempt int) error {
 		r.setSession(s)
 		return err
 	}
-	err = m.kn.Up(m.ctx, recordOf(t, cfg))
-	if err != nil && !errors.Is(err, keenetic.ErrForeign) {
-		m.logf(t.Name, "warn", "Keenetic: %v", err)
-		err = nil
-	}
-	if err == nil { // else the device is somebody else's, do not touch it
-		s.dev, err = m.net.open(s.ctx, t.Iface, cfg, m.st.Settings().Mark())
-	}
+	s.dev, err = r.raise(s, t, cfg)
 	if err != nil {
 		s.dev = nil
 		s.status, s.err = "error", err.Error()
@@ -321,6 +408,28 @@ func (r *runner) start(attempt int) error {
 	m.logf(t.Name, "info", "поднят интерфейс %s (%s, AWG %s)", t.Iface, endpointOf(cfg), cfg.Version())
 	go r.watch(s)
 	return nil
+}
+
+// raise brings the device of t up. It needs op.
+func (r *runner) raise(s *session, t *store.Tunnel, cfg *awgconf.Config) (device, error) {
+	m := r.m
+	ctx, done := r.waiting()
+	err := m.kn.Await(ctx, t.Iface)
+	done()
+	if err != nil {
+		return nil, errSuperseded
+	}
+	s.registered = m.kn.Enabled()
+	if err := m.kn.Up(m.ctx, recordOf(t, cfg)); errors.Is(err, keenetic.ErrForeign) {
+		return nil, err // the device is somebody else's, do not touch it
+	} else if err != nil {
+		m.logf(t.Name, "warn", "Keenetic: %v", err)
+	}
+	eps, err := r.resolve(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return m.net.open(t.Iface, cfg, m.st.Settings().Mark(), eps)
 }
 
 // retry repeats a failed start: at boot the endpoint's name often cannot be
@@ -362,16 +471,16 @@ func (r *runner) reconnect(t *store.Tunnel, cfg *awgconf.Config, eps map[int]str
 		}
 		return nil
 	}
-	if err := r.push(s.ctx, s, t, cfg, eps); err != nil {
+	if err := r.push(s, t, cfg, eps); err != nil {
 		return err
 	}
-	r.with(s, func() { s.status, s.err = "up", "" })
+	r.with(s, func() { s.status, s.err = connecting, "" })
 	return nil
 }
 
 // push configures the device of s. It needs op.
-func (r *runner) push(ctx context.Context, s *session, t *store.Tunnel, cfg *awgconf.Config, eps map[int]string) error {
-	err := s.dev.Apply(ctx, cfg, r.m.st.Settings().Mark(), eps)
+func (r *runner) push(s *session, t *store.Tunnel, cfg *awgconf.Config, eps map[int]string) error {
+	err := s.dev.Apply(cfg, r.m.st.Settings().Mark(), eps)
 	if s.stale = err != nil; s.stale {
 		return err
 	}

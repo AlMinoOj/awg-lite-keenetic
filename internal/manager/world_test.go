@@ -24,6 +24,8 @@ func init() { log.SetOutput(io.Discard) }
 
 // world stands in for the kernel, the network and Cloudflare.
 type world struct {
+	state string // the settings file
+
 	mu       sync.Mutex
 	devs     map[string]*fakeDev // by interface; like a real name, one at a time
 	openErrs int                 // how many opens still fail
@@ -36,6 +38,8 @@ type world struct {
 	rtt       time.Duration   // of a ping
 	present   map[string]bool // devices made by others
 	addrErr   error
+	noDNS     bool   // server.* cannot be looked up
+	slowDNS   string // endpoints that begin like this take a minute to look up
 }
 
 type fakeDev struct {
@@ -48,7 +52,7 @@ type fakeDev struct {
 	addrs   []netip.Prefix
 }
 
-func (w *world) open(_ context.Context, iface string, cfg *awgconf.Config, _ uint32) (device, error) {
+func (w *world) open(iface string, cfg *awgconf.Config, _ uint32, eps map[int]string) (device, error) {
 	w.mu.Lock()
 	w.opens++
 	if w.openErrs > 0 {
@@ -60,6 +64,10 @@ func (w *world) open(_ context.Context, iface string, cfg *awgconf.Config, _ uin
 		w.mu.Unlock()
 		return nil, errors.New("device busy")
 	}
+	if len(eps) != len(cfg.Peers) {
+		w.mu.Unlock()
+		return nil, errors.New("endpoints were not resolved")
+	}
 	d := &fakeDev{w: w, iface: iface, cfg: cfg}
 	w.devs[iface] = d
 	d.shake()
@@ -68,11 +76,31 @@ func (w *world) open(_ context.Context, iface string, cfg *awgconf.Config, _ uin
 	return d, nil
 }
 
-func (w *world) resolve(_ context.Context, cfg *awgconf.Config) (map[int]string, error) {
+func (w *world) resolve(ctx context.Context, cfg *awgconf.Config) (map[int]string, error) {
+	w.mu.Lock()
+	slow := w.slowDNS
+	w.mu.Unlock()
+	if slow != "" && strings.HasPrefix(cfg.Peers[0].Endpoint, slow) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Minute):
+		}
+	}
 	eps := map[int]string{}
 	for i, p := range cfg.Peers {
 		if strings.Contains(p.Endpoint, "invalid") {
 			return nil, errors.New("no such host")
+		}
+		if strings.HasPrefix(p.Endpoint, "server.") {
+			w.mu.Lock()
+			gone := w.noDNS
+			w.mu.Unlock()
+			if gone {
+				return nil, errors.New("no DNS")
+			}
+			eps[i] = epOld
+			continue
 		}
 		ep, err := engine.ResolveEndpoint(context.Background(), p.Endpoint) // an address: no lookup
 		if err != nil {
@@ -119,18 +147,15 @@ func (d *fakeDev) Stats() ([]engine.PeerStats, error) {
 	return []engine.PeerStats{{PublicKey: d.cfg.Peers[0].PublicKey, Endpoint: epOld}}, nil
 }
 
-func (d *fakeDev) Apply(ctx context.Context, cfg *awgconf.Config, _ uint32, eps map[int]string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func (d *fakeDev) Apply(cfg *awgconf.Config, _ uint32, eps map[int]string) error {
 	d.w.mu.Lock()
 	defer d.w.mu.Unlock()
 	if d.w.applyErrs > 0 {
 		d.w.applyErrs--
 		return errors.New("apply failed")
 	}
-	if len(eps) == 0 && strings.Contains(cfg.Peers[0].Endpoint, "invalid") {
-		return errors.New("no such host")
+	if len(eps) != len(cfg.Peers) {
+		return errors.New("endpoints were not resolved")
 	}
 	d.cfg = cfg
 	d.applies++
@@ -215,11 +240,12 @@ const (
 
 func newWorld(t *testing.T) (*Manager, *world) {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "state.json"))
+	state := filepath.Join(t.TempDir(), "state.json")
+	st, err := store.Open(state)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := &world{devs: map[string]*fakeDev{}, passes: always, rtt: 20 * time.Millisecond}
+	w := &world{state: state, devs: map[string]*fakeDev{}, passes: always, rtt: 20 * time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := newManager(ctx, st)
 	m.net = network{open: w.open, resolve: w.resolve, exists: w.exists, setAddrs: w.setAddrs}

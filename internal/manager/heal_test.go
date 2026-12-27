@@ -55,7 +55,7 @@ func TestHealByLocalPortWithoutDNS(t *testing.T) {
 	m, w := newWorld(t)
 	tun := putWarp(t, m, true)
 	cfg, _ := EffectiveConfig(tun)
-	cfg.Peers[0].Endpoint = "no.such.invalid:9"
+	cfg.Peers[0].Endpoint = "server.example:9"
 	tun.Kind, tun.Config, tun.Warp = "import", cfg, nil
 	if err := m.st.PutTunnel(tun); err != nil {
 		t.Fatal(err)
@@ -64,6 +64,7 @@ func TestHealByLocalPortWithoutDNS(t *testing.T) {
 	if err := m.Start("t1"); err != nil {
 		t.Fatal(err)
 	}
+	w.set(func() { w.noDNS = true }) // it was there for the start
 	eventually(t, m, "a handshake", func() bool { return logged(m, "помогло: смена локального порта (2)") == 1 })
 	if logged(m, "используется прежний адрес") != 1 {
 		t.Fatalf("the DNS failure is not reported: %v", messages(m))
@@ -190,7 +191,7 @@ func TestNoHealingWhenSwitchedOff(t *testing.T) {
 	if _, err := m.Update("t1", TunnelPatch{Monitor: &off}); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, m, "an unwatched tunnel is just up", func() bool { return view(m).Status == "up" })
+	eventually(t, m, "an unwatched tunnel is not judged", func() bool { return view(m).Status == "unchecked" })
 }
 
 // A port fixed in the config must not be moved, and the log must not claim it.
@@ -389,7 +390,7 @@ func TestLateCheckDoesNotHideHealing(t *testing.T) {
 func TestCreateWarp(t *testing.T) {
 	m, w := newWorld(t)
 	w.passes = func(c *awgconf.Config, _ int) bool { return c.Interface.AWG["rekey_timeout"] == "" } // only awg3.0
-	id, err := m.CreateWarp("mine", "", "webrtc", map[string]string{"Jc": "7"})
+	id, err := m.CreateWarp("mine", "", "webrtc")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,24 +409,21 @@ func TestCreateWarp(t *testing.T) {
 		t.Fatalf("%s %s, %d results", j.Status, j.Error, len(j.Results))
 	}
 	cfg, _ := EffectiveConfig(tun)
-	if tun.Name != "mine" || tun.Warp.Profile != "awg3.0" || tun.Warp.MaskMode != "webrtc" || cfg.Interface.AWG["jc"] != "7" ||
+	if tun.Name != "mine" || tun.Warp.Profile != "awg3.0" || tun.Warp.MaskMode != "webrtc" ||
 		warp.MaskLabel(cfg.Interface.AWG["i1"]) != "WebRTC" || w.dev(tun.Iface).cfg.Render() != cfg.Render() {
 		t.Fatalf("%+v", tun.Warp)
 	}
 	for _, bad := range [][2]string{{"nope", ""}, {"awg3.1", "dns"}} {
-		if _, err := m.CreateWarp("", bad[0], bad[1], nil); err == nil {
+		if _, err := m.CreateWarp("", bad[0], bad[1]); err == nil {
 			t.Errorf("%v accepted", bad)
 		}
-	}
-	if _, err := m.CreateWarp("", "", "", map[string]string{"jc": "many"}); err == nil {
-		t.Error("bad parameter accepted")
 	}
 }
 
 func TestCancelCreateWarp(t *testing.T) {
 	m, w := newWorld(t)
 	searching, release := blockSearch(m, w)
-	id, err := m.CreateWarp("", "auto", "", nil)
+	id, err := m.CreateWarp("", "auto", "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -202,7 +203,8 @@ func splitList(v string) []string {
 	return out
 }
 
-// Validate checks required fields and param syntax.
+// Validate checks required fields and each param by itself; engine.Check tells
+// whether the config as a whole will be accepted.
 func (c *Config) Validate() error {
 	if _, err := KeyHex(c.Interface.PrivateKey); err != nil {
 		return fmt.Errorf("PrivateKey: %w", err)
@@ -231,7 +233,15 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// ValidateParam checks the syntax of one AWG param.
+const (
+	maxPacket = 65507 // bytes; larger UDP packets cannot be sent
+	maxJunk   = 10000 // packets before each handshake; more would stall the library
+)
+
+var randomTag = regexp.MustCompile(`<\s*r[cd]?\s+(\d+)`)
+
+// ValidateParam checks one AWG param by itself. Whether the params go together
+// is for engine.Check.
 func ValidateParam(name, v string) error {
 	p, ok := LookupParam(name)
 	if !ok {
@@ -239,8 +249,13 @@ func ValidateParam(name, v string) error {
 	}
 	switch p.Kind {
 	case "int":
-		if _, err := strconv.ParseUint(v, 10, 32); err != nil {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil {
 			return fmt.Errorf("%s: ожидалось число, получено %q", p.Conf, v)
+		}
+		limits := map[string]uint64{"jc": maxJunk, "jmin": maxPacket, "jmax": maxPacket}
+		if limit, ok := limits[p.UAPI]; ok && n > limit {
+			return fmt.Errorf("%s: слишком много, не больше %d", p.Conf, limit)
 		}
 	case "range":
 		if !validRange(v) {
@@ -257,6 +272,13 @@ func ValidateParam(name, v string) error {
 	case "chain":
 		if strings.Count(v, "<") != strings.Count(v, ">") {
 			return fmt.Errorf("%s: несбалансированные теги <>", p.Conf)
+		}
+		size := 0
+		for _, m := range randomTag.FindAllStringSubmatch(v, -1) {
+			n, err := strconv.Atoi(m[1])
+			if size += n; err != nil || n > maxPacket || size > maxPacket {
+				return fmt.Errorf("%s: пакет получится больше %d байт", p.Conf, maxPacket)
+			}
 		}
 	}
 	return nil

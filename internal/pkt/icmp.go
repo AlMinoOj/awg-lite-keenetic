@@ -50,23 +50,18 @@ func IPv4ICMPEcho(src, dst netip.Addr, id, seq uint16, payload []byte) []byte {
 	return b
 }
 
-// ParseEchoReply parses an IPv4 packet (withIP=true) or a bare ICMP message
-// and reports an echo reply's id/seq and source.
-func ParseEchoReply(b []byte, withIP bool) (src netip.Addr, id, seq uint16, ok bool) {
-	if withIP {
-		if len(b) < 20 || b[0]>>4 != 4 || b[9] != 1 {
-			return src, 0, 0, false
-		}
-		ihl := int(b[0]&0x0f) * 4
-		if len(b) < ihl+8 {
-			return src, 0, 0, false
-		}
-		src = netip.AddrFrom4([4]byte(b[12:16]))
-		b = b[ihl:]
-	}
-	if len(b) < 8 || b[0] != 0 { // echo reply
+// ParseEchoReply parses an IPv4 packet and reports an echo reply's id/seq and
+// source.
+func ParseEchoReply(b []byte) (src netip.Addr, id, seq uint16, ok bool) {
+	if len(b) < 20 || b[0]>>4 != 4 || b[9] != 1 {
 		return src, 0, 0, false
 	}
+	ihl := int(b[0]&0x0f) * 4
+	if len(b) < ihl+8 || b[ihl] != 0 { // 0 = echo reply
+		return src, 0, 0, false
+	}
+	src = netip.AddrFrom4([4]byte(b[12:16]))
+	b = b[ihl:]
 	return src, binary.BigEndian.Uint16(b[4:]), binary.BigEndian.Uint16(b[6:]), true
 }
 

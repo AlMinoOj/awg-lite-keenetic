@@ -239,8 +239,13 @@ func probe(ctx context.Context, id Identity, c Candidate, o ScanOptions) Result 
 		return r
 	}
 	cfg := c.Recipe.Config(id, c.Endpoint, 1280)
+	eps, err := engine.ResolveEndpoints(ctx, cfg) // a lookup only if the user gave a name
+	if err != nil {
+		r.Err = err.Error()
+		return r
+	}
 	mt := memtun.New(1280)
-	dev, err := engine.Open(ctx, "scan", mt, cfg, o.Fwmark, map[int]string{0: c.Endpoint}, true)
+	dev, err := engine.Open("scan", mt, cfg, o.Fwmark, eps, true)
 	if err != nil {
 		r.Err = err.Error()
 		return r
