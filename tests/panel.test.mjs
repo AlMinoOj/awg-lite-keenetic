@@ -30,3 +30,11 @@ test('an empty number is sent as null, zero stays zero', () => {
   assert.equal(num({value: '0'}), 0);
   assert.equal(num({value: '1.5'}), 1.5);
 });
+
+test('the progress of a search', () => {
+  const [percent, progress] = [take('percent'), take('progress')];
+  assert.equal(percent({done: 0, total: 0, good: 0}), null);
+  assert.equal(progress(undefined), '');
+  assert.equal(percent({done: 28, total: 112, good: 1}), 25);
+  assert.equal(progress({done: 28, total: 112, good: 1}), '28/112, рабочих 1');
+});

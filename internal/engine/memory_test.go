@@ -60,10 +60,10 @@ func TestMemoryLimitFollowsTunnels(t *testing.T) {
 		}
 		devs = append(devs, d)
 	}
-	want(144, "three tunnels")
+	want(336, "three tunnels")
 	// what the limit is for: the library's buffers must fit with room to spare
-	if per := (heapMB() - before) / 3; per > 28 {
-		t.Fatalf("a tunnel holds %.0f MB, tunnelMemory is too small", per)
+	if per := (heapMB() - before) / 3; per > 40 {
+		t.Fatalf("a tunnel holds %.0f MB at rest, little is left for traffic", per)
 	} else {
 		t.Logf("a tunnel holds %.1f MB", per)
 	}
@@ -72,7 +72,7 @@ func TestMemoryLimitFollowsTunnels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want(144, "a scanner's small device")
+	want(336, "a scanner's small device")
 	scan.Close()
 
 	bad := cfg.Clone()
@@ -80,7 +80,7 @@ func TestMemoryLimitFollowsTunnels(t *testing.T) {
 	if _, err := open(bad, false); err == nil {
 		t.Fatal("no error")
 	}
-	want(144, "a failed start")
+	want(336, "a failed start")
 
 	for _, d := range devs {
 		d.Close()

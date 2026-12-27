@@ -3,21 +3,24 @@ package warp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
+	"time"
 )
 
 // network is a scripted Cloudflare: works decides which candidates pass.
 type network struct {
 	works     func(Identity, Candidate) bool
 	answers   string // this endpoint completes a handshake but passes no traffic
+	slow      bool
 	regErr    error
 	registers int
 	scans     [][]Candidate
 }
 
-func (n *network) finder() Finder {
-	return Finder{
+func (n *network) finder() *Finder {
+	return &Finder{
 		Scan: func(_ context.Context, id Identity, cs []Candidate, o ScanOptions) []Result {
 			n.scans = append(n.scans, cs)
 			var out []Result
@@ -27,7 +30,7 @@ func (n *network) finder() Finder {
 					r.Handshake = 20
 				}
 				if n.works != nil && n.works(id, c) {
-					r = Result{Candidate: c, OK: true, Handshake: 20, RTT: 30}
+					r = Result{Candidate: c, OK: true, Slow: n.slow, Handshake: 20, RTT: 30}
 				}
 				out = append(out, r)
 			}
@@ -45,7 +48,7 @@ func (n *network) finder() Finder {
 			if n.regErr != nil {
 				return nil, n.regErr
 			}
-			return &Account{ID: "new", PrivateKey: "new"}, nil
+			return &Account{ID: fmt.Sprint("new", n.registers), PrivateKey: "new", Created: time.Now()}, nil
 		},
 	}
 }
@@ -121,7 +124,7 @@ func TestFindReregisters(t *testing.T) {
 	s := healSearch(t)
 	s.Recipe.Profile = ProfileImported
 	f, err := n.finder().Find(context.Background(), s)
-	if err != nil || f.Account.ID != "new" || f.Recipe.Profile != DefaultProfile {
+	if err != nil || f.Account.ID != "new1" || f.Recipe.Profile != DefaultProfile {
 		t.Fatalf("%+v, err %v", f, err)
 	}
 	s.Reregister = false
@@ -152,5 +155,70 @@ func TestFindCancelled(t *testing.T) {
 	}
 	if len(n.scans) != 1 {
 		t.Fatal("the search went on after it was cancelled")
+	}
+}
+
+func TestUnusedAccountIsKept(t *testing.T) {
+	n := &network{}
+	f := n.finder()
+	ctx := context.Background()
+	for range 5 {
+		if _, err := f.Find(ctx, healSearch(t)); !errors.Is(err, ErrNotFound) {
+			t.Fatal(err)
+		}
+	}
+	if n.registers != 1 {
+		t.Fatalf("%d accounts registered for five failed searches", n.registers)
+	}
+	n.works = func(id Identity, _ Candidate) bool { return id.PrivateKey == "new" }
+	for _, want := range []string{"new1", "new2"} { // found: the account belongs to a tunnel now
+		if got, err := f.Find(ctx, healSearch(t)); err != nil || got.Account.ID != want {
+			t.Fatalf("%+v, %v; want %s", got, err, want)
+		}
+	}
+	// a search that did not need another account must not lose or keep one
+	n.works = func(Identity, Candidate) bool { return true }
+	if got, err := f.Find(ctx, healSearch(t)); err != nil || got.Account.ID != "old" || len(f.spare) != 0 {
+		t.Fatalf("%+v, %v, %d spare", got, err, len(f.spare))
+	}
+	f.spare = []*Account{{ID: "stale", Created: time.Now().Add(-2 * spareLife)}}
+	n.works = nil
+	if _, _ = f.Find(ctx, healSearch(t)); n.registers != 3 || len(f.spare) != 1 || f.spare[0].ID != "new3" {
+		t.Fatalf("a day-old account was offered again: %d registrations, %d spare", n.registers, len(f.spare))
+	}
+}
+
+func TestOnlySlowConnections(t *testing.T) {
+	n := &network{works: func(Identity, Candidate) bool { return true }, slow: true}
+	s := healSearch(t)
+	if got, err := n.finder().Find(context.Background(), s); err != nil || !got.Slow {
+		t.Fatalf("a slow connection is better than none: %+v, %v", got, err)
+	}
+	s.NoSlow = true
+	n.scans = nil
+	if _, err := n.finder().Find(context.Background(), s); !errors.Is(err, ErrOnlySlow) || len(n.scans) != 1 || n.registers != 0 {
+		t.Fatalf("err %v, %d scans, %d registrations", err, len(n.scans), n.registers)
+	}
+}
+
+// New tunnels that fail must not register without end either, but a spare
+// account that is itself bad must not block them for a day.
+func TestSparesForNewTunnels(t *testing.T) {
+	n := &network{}
+	f := n.finder()
+	s := Search{Recipe: mustRecipe(t, "awg3.1", MaskQUIC, nil), Reregister: true, PerPool: 1, Ports: PrimaryPorts}
+	for range 5 {
+		if _, err := f.Find(context.Background(), s); !errors.Is(err, ErrNotFound) {
+			t.Fatal(err)
+		}
+	}
+	if n.registers != 2 || len(f.spare) != 2 || f.spare[0] == f.spare[1] {
+		t.Fatalf("%d registrations, %d spare", n.registers, len(f.spare))
+	}
+	n.works = func(Identity, Candidate) bool { return true }
+	a, _ := f.Find(context.Background(), s)
+	b, _ := f.Find(context.Background(), s)
+	if a.Account == b.Account || len(f.spare) != 0 {
+		t.Fatal("one account in two tunnels")
 	}
 }

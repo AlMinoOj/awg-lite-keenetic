@@ -63,6 +63,8 @@ func TestSettingsCheck(t *testing.T) {
 		"proxy":            {func(s *Settings) { s.APIProxy = "socks5://127.0.0.1:1080" }, true},
 		"proxy with DNS":   {func(s *Settings) { s.APIProxy = "socks5h://127.0.0.1:1080" }, true},
 		"proxy w/o scheme": {func(s *Settings) { s.APIProxy = "127.0.0.1:1080" }, false},
+		"fwmark":           {func(s *Settings) { s.Fwmark = 0xffffffff }, true},
+		"negative fwmark":  {func(s *Settings) { s.Fwmark = -1 }, false},
 		"IPv6 ping target": {func(s *Settings) { s.ProbeTarget = "::1" }, false},
 	} {
 		s := Defaults()
@@ -79,13 +81,13 @@ func TestNormalizeSaysWhatItFixed(t *testing.T) {
 		t.Fatalf("defaults were changed: %v", fixed)
 	}
 	s.LossMaxPct, s.ScanConcurrency, s.CooldownSec, s.HandshakeMaxSec, s.RTTFactor = 0, 99, 0, 0, 0
-	s.RotateProfiles = nil
+	s.RotateProfiles, s.Fwmark = nil, -1
 	s.MaskDomains = []string{"https://ya.ru/", "просто текст"}
 	fixed := strings.Join(s.Normalize(), "\n")
-	if s.LossMaxPct != 1 || s.ScanConcurrency != 16 || s.CooldownSec != 0 || s.HandshakeMaxSec != 180 || s.RTTFactor != 3 || len(s.RotateProfiles) != 2 || len(s.MaskDomains) != 1 {
+	if s.LossMaxPct != 1 || s.Fwmark != 0 || s.ScanConcurrency != 16 || s.CooldownSec != 0 || s.HandshakeMaxSec != 180 || s.RTTFactor != 3 || len(s.RotateProfiles) != 2 || len(s.MaskDomains) != 1 {
 		t.Fatalf("%+v", s)
 	}
-	for _, want := range []string{"порог потерь: 0 заменено на 1", "сканера: 99 заменено на 16", "профили для ротации", "просто текст"} {
+	for _, want := range []string{"порог потерь: 0 заменено на 1", "сканера: 99 заменено на 16", "профили для ротации", "fwmark", "просто текст"} {
 		if !strings.Contains(fixed, want) {
 			t.Errorf("%q is not reported in:\n%s", want, fixed)
 		}

@@ -3,13 +3,14 @@ package keenetic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 // fakeRCI keeps a tiny running config and applies the commands awg-lite sends.
@@ -108,14 +109,14 @@ func TestEnsureCreatesAndConverges(t *testing.T) {
 	if !c.Available(ctx) {
 		t.Fatal("fake RCI not available")
 	}
-	w := Want{Name: "OpkgTun2", Desc: "AutoConfig", Addr: netip.MustParsePrefix("172.16.0.2/32"), MTU: 1280, Up: true, DNS: []string{"1.1.1.1", "1.0.0.1"}}
-	changed, err := c.Ensure(ctx, w, nil)
+	w := Want{Name: "OpkgTun2", Desc: "AutoConfig", MTU: 1280, Up: true, DNS: []string{"1.1.1.1", "1.0.0.1"}}
+	changed, err := c.Ensure(ctx, w)
 	if err != nil || !changed {
 		t.Fatal(changed, err)
 	}
 	recs, _ := c.Records(ctx)
 	r := recs["OpkgTun2"]
-	if r.Description != "AutoConfig" || !r.Public || r.Address != "172.16.0.2" || r.Mask != "255.255.255.255" || r.MTU != 1280 || !r.Up {
+	if r.Description != "AutoConfig" || !r.Public || r.Address != "" || r.MTU != 1280 || !r.Up {
 		t.Fatalf("%+v", r)
 	}
 	if len(f.ns) != 2 {
@@ -123,13 +124,13 @@ func TestEnsureCreatesAndConverges(t *testing.T) {
 	}
 	// second run: nothing to change, nothing to save
 	n := len(f.posts)
-	changed, err = c.Ensure(ctx, w, nil)
+	changed, err = c.Ensure(ctx, w)
 	if err != nil || changed || len(f.posts) != n {
 		t.Fatalf("not idempotent: changed=%v err=%v posts %d→%d", changed, err, n, len(f.posts))
 	}
 	// rename + other DNS
 	w.Desc, w.DNS = "Germany", []string{"9.9.9.9"}
-	if changed, err = c.Ensure(ctx, w, nil); err != nil || !changed {
+	if changed, err = c.Ensure(ctx, w); err != nil || !changed {
 		t.Fatal(changed, err)
 	}
 	recs, _ = c.Records(ctx)
@@ -141,7 +142,7 @@ func TestEnsureCreatesAndConverges(t *testing.T) {
 func TestEnsureRefusesFircRecord(t *testing.T) {
 	f, c := newFake(t)
 	f.ifs["OpkgTun0"] = map[string]any{"description": "firc:abc vless"}
-	_, err := c.Ensure(context.Background(), Want{Name: "OpkgTun0", Desc: "x", Up: true}, nil)
+	_, err := c.Ensure(context.Background(), Want{Name: "OpkgTun0", Desc: "x", Up: true})
 	if err == nil || !strings.Contains(err.Error(), "firc") {
 		t.Fatalf("err = %v", err)
 	}
@@ -153,7 +154,7 @@ func TestEnsureRefusesFircRecord(t *testing.T) {
 func TestPostError(t *testing.T) {
 	f, c := newFake(t)
 	f.fail = "security-level"
-	_, err := c.Ensure(context.Background(), Want{Name: "OpkgTun1", Desc: "x", Up: true}, nil)
+	_, err := c.Ensure(context.Background(), Want{Name: "OpkgTun1", Desc: "x", Up: true})
 	if err == nil || !strings.Contains(err.Error(), "refused") {
 		t.Fatalf("err = %v", err)
 	}
@@ -165,7 +166,7 @@ func TestEnsureSharedAddress(t *testing.T) {
 	// a leftover address is dropped, the rest applied
 	f.ifs["OpkgTun2"] = map[string]any{"description": "old", "ip": map[string]any{"address": map[string]any{"address": "172.16.0.2", "mask": "255.255.255.255"}}}
 	w := Want{Name: "OpkgTun2", Desc: "AutoConfig", MTU: 1280, Up: true, DNS: []string{"1.1.1.1"}}
-	changed, err := c.Ensure(ctx, w, nil)
+	changed, err := c.Ensure(ctx, w)
 	if err != nil || !changed {
 		t.Fatal(changed, err)
 	}
@@ -174,25 +175,26 @@ func TestEnsureSharedAddress(t *testing.T) {
 	if r.Address != "" || !r.Up || r.Description != "AutoConfig" || r.MTU != 1280 || len(f.ns) != 1 {
 		t.Fatalf("%+v %v", r, f.ns)
 	}
-	if changed, err = c.Ensure(ctx, w, nil); err != nil || changed {
+	if changed, err = c.Ensure(ctx, w); err != nil || changed {
 		t.Fatal("not idempotent", changed, err)
 	}
-	// errors don't stop the rest: up and DNS still applied
-	f.fail = "10.9.0.2"
-	w.Name, w.Addr = "OpkgTun5", netip.MustParsePrefix("10.9.0.2/32")
-	_, err = c.Ensure(ctx, w, nil)
+	// a refusal does not stop the rest: up and DNS are still applied
+	f.fail = "address"
+	f.ifs["OpkgTun5"] = map[string]any{"description": "old", "ip": map[string]any{"address": map[string]any{"address": "10.9.0.2"}}}
+	w.Name, w.DNS = "OpkgTun5", nil
+	_, err = c.Ensure(ctx, w)
 	recs, _ = c.Records(ctx)
-	if err == nil || !recs["OpkgTun5"].Up || len(f.ns) != 2 {
-		t.Fatalf("err=%v %+v %v", err, recs["OpkgTun5"], f.ns)
+	if err == nil || !recs["OpkgTun5"].Up || recs["OpkgTun5"].Description != "AutoConfig" {
+		t.Fatalf("err=%v %+v", err, recs["OpkgTun5"])
 	}
 }
 
 func TestRemoveClearsDNS(t *testing.T) {
 	f, c := newFake(t)
 	ctx := context.Background()
-	c.Ensure(ctx, Want{Name: "OpkgTun3", Desc: "x", Up: true, DNS: []string{"1.1.1.1"}}, nil)
+	c.Ensure(ctx, Want{Name: "OpkgTun3", Desc: "x", Up: true, DNS: []string{"1.1.1.1"}})
 	f.ns = append(f.ns, NameServer{Address: "8.8.8.8", Interface: "OpkgTun9"})
-	if err := c.Remove(ctx, "OpkgTun3", "opkgtun-test-none"); err != nil {
+	if err := c.Remove(ctx, "OpkgTun3"); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := f.ifs["OpkgTun3"]; ok || len(f.ns) != 1 || f.ns[0].Interface != "OpkgTun9" {
@@ -206,9 +208,55 @@ func TestNames(t *testing.T) {
 			t.Fatalf("%s: %q, want %q", dev, got, want)
 		}
 	}
-	recs := map[string]Record{"OpkgTun0": {}, "OpkgTun2": {}}
-	n, err := FreeIndex(recs, map[int]bool{1: true})
-	if err != nil || n != 3 {
-		t.Fatal(n, err)
+}
+
+func TestForeignRecordIsLeftAlone(t *testing.T) {
+	f, c := newFake(t)
+	ctx := context.Background()
+	f.ifs["OpkgTun0"] = map[string]any{"description": "firc:abc", "up": true}
+	if _, err := c.Ensure(ctx, Want{Name: "OpkgTun0", Desc: "x", Up: true}); !errors.Is(err, ErrForeign) {
+		t.Fatalf("Ensure: %v", err)
+	}
+	if err := c.SetUp(ctx, "OpkgTun0", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetUp(ctx, "OpkgTun7", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.posts) != 0 || f.ifs["OpkgTun0"]["up"] != true || f.ifs["OpkgTun7"] != nil {
+		t.Fatalf("a foreign or missing record was changed: %v", f.posts)
+	}
+	f.ifs["OpkgTun1"] = map[string]any{"description": "mine", "up": true}
+	if err := c.SetUp(ctx, "OpkgTun1", false); err != nil || f.ifs["OpkgTun1"]["up"] != false {
+		t.Fatalf("own record: %v, %v", err, f.ifs["OpkgTun1"])
+	}
+}
+
+func TestOwnNameLikeForeign(t *testing.T) {
+	_, c := newFake(t)
+	w := Want{Name: "OpkgTun3", Desc: "firc: main", Up: true}
+	for range 2 {
+		if _, err := c.Ensure(context.Background(), w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if recs, _ := c.Records(context.Background()); recs["OpkgTun3"].Description != "firc main" {
+		t.Fatalf("%q", recs["OpkgTun3"].Description)
+	}
+}
+
+func TestLongNameConverges(t *testing.T) {
+	_, c := newFake(t)
+	ctx := context.Background()
+	w := Want{Name: "OpkgTun3", Desc: "x" + strings.Repeat("ж", 50), MTU: 1280, Up: true} // byte 64 is inside a letter
+	if changed, err := c.Ensure(ctx, w); err != nil || !changed {
+		t.Fatalf("%v %v", changed, err)
+	}
+	recs, _ := c.Records(ctx)
+	if d := recs["OpkgTun3"].Description; !utf8.ValidString(d) || strings.Contains(d, "\ufffd") || len(d) != 63 {
+		t.Fatalf("description %q", d)
+	}
+	if changed, err := c.Ensure(ctx, w); err != nil || changed {
+		t.Fatalf("the config is written again on every start: %v %v", changed, err)
 	}
 }

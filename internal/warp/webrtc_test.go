@@ -45,21 +45,37 @@ func TestWebRTCSignatures(t *testing.T) {
 	}
 }
 
-func TestApplyMask(t *testing.T) {
-	p, _ := GetProfile("awg3.1")
-	base := p.Params(nil)
-	if MaskKind(base["i1"]) != MaskQUIC {
-		t.Fatal("awg3.1 must carry a QUIC I1 by default")
-	}
-	w := applyMask(base, MaskWebRTC, nil)
-	if MaskKind(w["i1"]) != MaskWebRTC || MaskKind(w["i2"]) != MaskWebRTC || w["jc"] != base["jc"] {
+func TestMaskWear(t *testing.T) {
+	quic, _ := maskByKind(MaskQUIC)
+	webrtc, _ := maskByKind(MaskWebRTC)
+	own := map[string]string{"i1": quic.tags(nil)[0], "i2": SigDNS, "i3": SigSTUN, "jc": "4"}
+	w := webrtc.wear(own, own, nil)
+	if MaskKind(w["i1"]) != MaskWebRTC || MaskKind(w["i2"]) != MaskWebRTC || w["i3"] != SigSTUN || w["jc"] != "4" {
 		t.Fatalf("webrtc: %v", w)
 	}
-	if MaskKind(base["i1"]) != MaskQUIC {
-		t.Fatal("input must not be modified")
+	if MaskKind(own["i1"]) != MaskQUIC || own["i2"] != SigDNS {
+		t.Fatal("the input was modified")
 	}
-	q := applyMask(w, MaskQUIC, nil)
-	if MaskKind(q["i1"]) != MaskQUIC || q["i2"] != "" {
+	if q := quic.wear(w, own, nil); MaskKind(q["i1"]) != MaskQUIC || q["i2"] != SigDNS || q["i3"] != SigSTUN {
 		t.Fatalf("quic after webrtc: %v", q)
+	}
+	if q := quic.wear(w, nil, nil); q["i2"] != "" {
+		t.Fatalf("a second WebRTC packet was left under QUIC: %v", q)
+	}
+}
+
+func TestMaskTable(t *testing.T) {
+	for _, m := range Masks() {
+		if !ValidMaskMode(m.Kind) || m.Name == "" || m.Desc == "" {
+			t.Errorf("%+v", m)
+		}
+		for _, tag := range m.tags(nil) {
+			if MaskKind(tag) != m.Kind || MaskLabel(tag) == "" {
+				t.Errorf("%s does not recognise its own packet", m.Name)
+			}
+		}
+	}
+	if !ValidMaskMode(MaskAuto) || ValidMaskMode("dns") || MaskKind(SigDNS) != "" {
+		t.Error("unknown masks")
 	}
 }

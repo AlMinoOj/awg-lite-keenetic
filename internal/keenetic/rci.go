@@ -14,9 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -166,6 +164,27 @@ type Record struct {
 	Up          bool
 }
 
+// ErrForeign means that a record belongs to another program (firc).
+var ErrForeign = errors.New("интерфейс занят другой программой")
+
+const foreignMark = "firc:" // how firc marks its own records
+
+// Foreign reports whether the record belongs to firc.
+func (r Record) Foreign() bool { return strings.HasPrefix(r.Description, foreignMark) }
+
+// description is a tunnel's name as the firmware will keep it: at most 64
+// bytes, but never half a letter, and never like a foreign record, or awg-lite
+// would refuse its own tunnel.
+func description(name string) string {
+	if rest, ok := strings.CutPrefix(name, foreignMark); ok {
+		name = strings.TrimSuffix(foreignMark, ":") + rest
+	}
+	if len(name) > 64 {
+		name = strings.ToValidUTF8(name[:64], "")
+	}
+	return name
+}
+
 type rcIface struct {
 	Description   string `json:"description"`
 	SecurityLevel struct {
@@ -226,36 +245,26 @@ func iface(name string, kv ...any) map[string]any {
 
 // Want is the desired state of one OpkgTun record.
 type Want struct {
-	Name string       // OpkgTun<N>
-	Desc string       // shown as the interface name
-	Addr netip.Prefix // IPv4 address in the firmware config; zero = none
+	Name string // OpkgTun<N>
+	Desc string // shown as the interface name
 	MTU  int
 	Up   bool
 	DNS  []string // IPv4 name servers bound to the interface
 }
 
-func maskOf(bits int) string {
-	m := net.CIDRMask(bits, 32)
-	return net.IP(m).String()
-}
-
 // Ensure creates the record if needed and brings it to w. changed is true
 // when the configuration (not just up/down) was modified and needs a save.
-// A record that exists with another owner's mark ("firc:...") is refused.
-func (c *Client) Ensure(ctx context.Context, w Want, recs map[string]Record) (changed bool, err error) {
-	if recs == nil {
-		if recs, err = c.Records(ctx); err != nil {
-			return false, err
-		}
+// A foreign record is refused with ErrForeign.
+func (c *Client) Ensure(ctx context.Context, w Want) (changed bool, err error) {
+	recs, err := c.Records(ctx)
+	if err != nil {
+		return false, err
 	}
 	cur, exists := recs[w.Name]
-	if exists && strings.HasPrefix(cur.Description, "firc:") {
-		return false, fmt.Errorf("%s занят firc (%q)", w.Name, cur.Description)
+	if exists && cur.Foreign() {
+		return false, fmt.Errorf("%s (%q): %w", w.Name, cur.Description, ErrForeign)
 	}
-	desc := w.Desc
-	if len(desc) > 64 {
-		desc = desc[:64]
-	}
+	desc := description(w.Desc)
 	if !exists {
 		if err := c.post(ctx, iface(w.Name, "description", desc)); err != nil {
 			return false, fmt.Errorf("создание %s: %w", w.Name, err)
@@ -263,18 +272,9 @@ func (c *Client) Ensure(ctx context.Context, w Want, recs map[string]Record) (ch
 		cur, changed = Record{Description: desc}, true
 	}
 	var errs []error
-	// The address goes first and on its own, so a refusal doesn't block the
-	// rest. No address (the usual case) clears a configured one.
-	want := w.Addr
-	if want.IsValid() {
-		a, m := want.Addr().String(), maskOf(want.Bits())
-		if cur.Address != a || cur.Mask != m {
-			changed = true
-			if err := c.post(ctx, iface(w.Name, "ip", map[string]any{"address": map[string]any{"address": a, "mask": m}})); err != nil {
-				errs = append(errs, fmt.Errorf("адрес %s: %w", w.Name, err))
-			}
-		}
-	} else if cur.Address != "" {
+	// clear an address left by an older version, on its own, so that a refusal
+	// does not block the rest
+	if cur.Address != "" {
 		changed = true
 		if err := c.post(ctx, iface(w.Name, "ip", map[string]any{"address": map[string]any{"no": true}})); err != nil {
 			errs = append(errs, fmt.Errorf("адрес %s: %w", w.Name, err))
@@ -346,66 +346,32 @@ func (c *Client) syncNameServers(ctx context.Context, name string, want []string
 	return true, nil
 }
 
-// SetUp switches the record up or down (not saved: a start sets it again).
+// SetUp switches the record up or down (not saved: a start sets it again). A
+// foreign record is left alone, and so is one that is gone.
 func (c *Client) SetUp(ctx context.Context, name string, up bool) error {
+	recs, err := c.Records(ctx)
+	if err != nil {
+		return err
+	}
+	if r, ok := recs[name]; !ok || r.Foreign() {
+		return nil
+	}
 	return c.post(ctx, iface(name, "up", up))
 }
 
 // Remove deletes the record with its name servers; the firmware removes the
-// device, and a device left behind is un-persisted.
-func (c *Client) Remove(ctx context.Context, name, dev string) error {
+// device by itself, as a rule.
+func (c *Client) Remove(ctx context.Context, name string) error {
 	if _, err := c.syncNameServers(ctx, name, nil); err != nil {
 		return err
 	}
 	if err := c.post(ctx, iface(name, "no", true)); err != nil {
 		return fmt.Errorf("удаление %s: %w", name, err)
 	}
-	for i := 0; i < 10; i++ {
-		if _, err := net.InterfaceByName(dev); err != nil {
-			return nil
-		}
-		time.Sleep(300 * time.Millisecond)
-	}
-	return unpersist(dev)
+	return nil
 }
 
 // Save writes the running config to flash.
 func (c *Client) Save(ctx context.Context) error {
 	return c.post(ctx, map[string]any{"system": map[string]any{"configuration": map[string]any{"save": map[string]any{}}}})
-}
-
-// WaitDevice waits until the firmware has created dev.
-func WaitDevice(ctx context.Context, dev string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		if _, err := net.InterfaceByName(dev); err == nil {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("прошивка не создала устройство %s", dev)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
-}
-
-// FreeIndex picks the lowest OpkgTun number that has no record, no device
-// and is not in used.
-func FreeIndex(recs map[string]Record, used map[int]bool) (int, error) {
-	for n := 0; n <= MaxIndex; n++ {
-		if used[n] {
-			continue
-		}
-		if _, ok := recs[RecName(n)]; ok {
-			continue
-		}
-		if _, err := net.InterfaceByName(DevName(n)); err == nil {
-			continue
-		}
-		return n, nil
-	}
-	return 0, errors.New("нет свободного номера OpkgTun (0–16)")
 }

@@ -6,10 +6,15 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
+	"time"
 )
 
 // ErrNotFound means that no endpoint and profile passed the check.
 var ErrNotFound = errors.New("ни один эндпоинт/профиль не прошёл проверку (возможно, WARP блокируется полностью)")
+
+// ErrOnlySlow means that endpoints answer, but none within the RTT limit.
+var ErrOnlySlow = errors.New("замены быстрее нет: у всех найденных адресов RTT выше порога; если такая задержка устраивает, поднимите порог RTT в настройках")
 
 const (
 	maxGood      = 8  // endpoints remembered with a tunnel
@@ -19,13 +24,51 @@ const (
 
 // Finder looks for a working WARP connection. Its two dependencies are the
 // network: tests replace them.
+//
+// It keeps the accounts it registered but found no use for and offers them to
+// the next search. Otherwise a blocked WARP would mean a new Cloudflare
+// account every ten minutes, for nothing.
 type Finder struct {
 	Scan     func(context.Context, Identity, []Candidate, ScanOptions) []Result
 	Register func(context.Context, APIOptions, func(string, ...any)) (*Account, error)
+
+	mu    sync.Mutex
+	spare []*Account
 }
 
 // NewFinder returns a Finder that uses the real network.
-func NewFinder() Finder { return Finder{Scan: Scan, Register: RegisterAuto} }
+func NewFinder() *Finder { return &Finder{Scan: Scan, Register: RegisterAuto} }
+
+// spareLife is how long an unused account is offered again. After that a new
+// one is worth a try: the old one itself may be the problem.
+const spareLife = 24 * time.Hour
+
+// takeAccount returns a spare account or registers one. An account is only
+// ever handed to one search: two tunnels cannot share it.
+func (f *Finder) takeAccount(ctx context.Context, s *Search) (acc *Account, fresh bool, err error) {
+	f.mu.Lock()
+	for len(f.spare) > 0 {
+		acc := f.spare[0]
+		f.spare = f.spare[1:]
+		if time.Since(acc.Created) < spareLife {
+			f.mu.Unlock()
+			s.Logf("используется аккаунт WARP %s, зарегистрированный раньше", acc.ID)
+			return acc, false, nil
+		}
+	}
+	f.mu.Unlock()
+	acc, err = f.Register(ctx, s.API, s.Logf)
+	if err == nil {
+		s.Logf("зарегистрирован аккаунт WARP %s", acc.ID)
+	}
+	return acc, true, err
+}
+
+func (f *Finder) keepAccount(acc *Account) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.spare = append(f.spare, acc)
+}
 
 // Search says where to start looking and how far to go. New tunnels and
 // self-healing differ only in these starting conditions.
@@ -34,6 +77,9 @@ type Search struct {
 	Recipe  Recipe   // tried first
 	Current string   // the endpoint that has just failed with Recipe
 	Good    []string // endpoints that worked before
+	// NoSlow: do not settle for a connection over the RTT limit, because the
+	// tunnel has a working one of that kind already.
+	NoSlow bool
 
 	Rotate     []string // profiles to try next
 	Reregister bool     // as a last resort, try a new account
@@ -45,9 +91,23 @@ type Search struct {
 	Options ScanOptions // Want and Progress are set by the search
 
 	// Optional reports.
-	Stage   func(stage, progress string)
+	Stage   func(stage string, p Progress)
 	Results func([]Result) // the best of what was tested so far, without recipes
 	Logf    func(format string, a ...any)
+}
+
+// Progress is how far a scan has got; zero before it begins.
+type Progress struct {
+	Done  int `json:"done"`
+	Total int `json:"total"`
+	Good  int `json:"good"`
+}
+
+func (p Progress) String() string {
+	if p.Total == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d/%d, рабочих %d", p.Done, p.Total, p.Good)
 }
 
 // Found is a connection that passed the check.
@@ -58,26 +118,44 @@ type Found struct {
 	Why     string   // what had to change, for the log
 }
 
+// String is the connection in one line.
+func (f *Found) String() string {
+	mask := ""
+	if f.Mask != "" {
+		mask = ", маска " + f.Mask
+	}
+	return fmt.Sprintf("%s (профиль %s%s, RTT %.0f мс, потери %.0f%%)", f.Endpoint, f.Recipe.Profile, mask, f.RTT, f.Loss*100)
+}
+
 // Find tries, in this order: the given recipe on many endpoints, the other
-// profiles, and a new account. It returns ErrNotFound when nothing works.
-func (f Finder) Find(ctx context.Context, s Search) (*Found, error) {
+// profiles, and a new account. It returns ErrNotFound when nothing works, and
+// ErrOnlySlow when only slow connections do and s.NoSlow is set.
+func (f *Finder) Find(ctx context.Context, s Search) (found *Found, err error) {
 	if s.Stage == nil {
-		s.Stage = func(string, string) {}
+		s.Stage = func(string, Progress) {}
 	}
 	if s.Logf == nil {
 		s.Logf = func(string, ...any) {}
 	}
 	run := &search{Finder: f, Search: s}
+	var taken []*Account
+	defer func() {
+		for _, acc := range taken {
+			if found == nil || acc != found.Account {
+				f.keepAccount(acc)
+			}
+		}
+	}()
 
-	isNew := s.Account == nil
-	if isNew {
-		s.Stage("регистрация аккаунта WARP", "")
-		acc, err := f.Register(ctx, s.API, s.Logf)
+	isNew := false // registered just now, so another one would not help
+	if s.Account == nil {
+		s.Stage("регистрация аккаунта WARP", Progress{})
+		acc, fresh, err := f.takeAccount(ctx, &s)
 		if err != nil {
 			return nil, err
 		}
-		s.Logf("зарегистрирован аккаунт WARP %s", acc.ID)
-		run.Account = acc
+		taken = append(taken, acc)
+		run.Account, isNew = acc, fresh
 	}
 
 	// 1. the given recipe, new endpoint
@@ -98,15 +176,16 @@ func (f Finder) Find(ctx context.Context, s Search) (*Found, error) {
 		}
 	}
 
-	// 3. a new account; pointless if the one in use is new already
+	// 3. another account
 	if isNew || !s.Reregister {
 		return nil, ErrNotFound
 	}
-	s.Stage("перерегистрация WARP", "")
-	acc, err := f.Register(ctx, s.API, s.Logf)
+	s.Stage("перерегистрация WARP", Progress{})
+	acc, _, err := f.takeAccount(ctx, &s)
 	if err != nil {
 		return nil, fmt.Errorf("перерегистрация: %w", err)
 	}
+	taken = append(taken, acc)
 	run.Account = acc
 	r := s.Recipe
 	if r.Profile == ProfileImported || IsLegacy(r.Profile) {
@@ -129,7 +208,7 @@ type scope struct {
 
 // search is the state of one Find.
 type search struct {
-	Finder
+	*Finder
 	Search
 	scans     int
 	answering []string // completed a handshake but passed no traffic
@@ -143,13 +222,15 @@ func (s *search) try(ctx context.Context, r Recipe, sc scope, stage, why string)
 	for _, v := range vs {
 		label := stage
 		if len(vs) > 1 {
-			label += map[bool]string{true: " (WebRTC)", false: " (QUIC)"}[MaskKind(v.Params["i1"]) == MaskWebRTC]
+			if m, _, ok := maskOf(v.Params["i1"]); ok {
+				label += " (" + m.Name + ")"
+			}
 		}
-		s.Stage(label, "")
+		s.Stage(label, Progress{})
 		o := s.Options
 		o.Want = sc.want
 		o.Progress = func(done, total, good int) {
-			s.Stage(label, fmt.Sprintf("%d/%d, рабочих %d", done, total, good))
+			s.Stage(label, Progress{done, total, good})
 		}
 		// the failed endpoint is skipped only with the recipe it failed with
 		failed := ""
@@ -162,6 +243,9 @@ func (s *search) try(ctx context.Context, r Recipe, sc scope, stage, why string)
 			return nil, err
 		}
 		s.report(res)
+		if len(res) > 0 && res[0].OK && res[0].Slow && s.NoSlow {
+			return nil, ErrOnlySlow // a disguise or an account does not make the way shorter
+		}
 		if len(res) > 0 && res[0].OK {
 			return &Found{Result: res[0], Account: s.Account, Good: goodList(res, s.Good), Why: why}, nil
 		}

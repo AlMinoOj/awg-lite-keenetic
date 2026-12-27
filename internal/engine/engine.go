@@ -24,9 +24,7 @@ import (
 
 // Device is a running AmneziaWG device.
 type Device struct {
-	Name string
-	tun  tun.Device
-	dev  *device.Device
+	dev *device.Device
 
 	mu      sync.Mutex
 	closed  bool
@@ -48,7 +46,7 @@ func newLogger(name string) *device.Logger {
 
 // Open starts a device on the given TUN and applies cfg. quiet devices
 // (scanner probes) get no logs and the low-memory LiteBind.
-func Open(ctx context.Context, name string, t tun.Device, cfg *awgconf.Config, fwmark int, endpoints map[int]string, quiet bool) (*Device, error) {
+func Open(ctx context.Context, name string, t tun.Device, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string, quiet bool) (*Device, error) {
 	var bind conn.Bind = conn.NewDefaultBind()
 	if quiet {
 		bind = NewLiteBind()
@@ -57,18 +55,22 @@ func Open(ctx context.Context, name string, t tun.Device, cfg *awgconf.Config, f
 }
 
 // OpenBind is Open with an explicit UDP bind.
-func OpenBind(ctx context.Context, name string, t tun.Device, bind conn.Bind, cfg *awgconf.Config, fwmark int, endpoints map[int]string, quiet bool) (*Device, error) {
+func OpenBind(ctx context.Context, name string, t tun.Device, bind conn.Bind, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string, quiet bool) (*Device, error) {
 	var logger *device.Logger
 	if quiet {
 		logger = &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf}
 	} else {
 		logger = newLogger(name)
 	}
-	d := &Device{Name: name, tun: t, counted: !quiet}
+	d := &Device{counted: !quiet}
 	if d.counted {
 		countTunnels(1)
 	}
-	d.dev = device.NewDevice(t, bind, logger)
+	if quiet { // a handful of packets: no limit needed, and no batches
+		d.dev = device.NewDevice(t, bind, logger)
+	} else {
+		d.dev = newDevice(t, bind, logger)
+	}
 	if err := d.Apply(ctx, cfg, fwmark, endpoints); err != nil {
 		d.Close()
 		return nil, err
@@ -83,7 +85,7 @@ func OpenBind(ctx context.Context, name string, t tun.Device, bind conn.Bind, cf
 // Apply replaces the whole device config (params + peers) without touching the
 // TUN interface. endpoints overrides peer endpoints (index → ip:port); missing
 // ones are resolved from cfg.
-func (d *Device) Apply(ctx context.Context, cfg *awgconf.Config, fwmark int, endpoints map[int]string) error {
+func (d *Device) Apply(ctx context.Context, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string) error {
 	devPart, err := cfg.DeviceUAPI(fwmark)
 	if err != nil {
 		return err
@@ -111,15 +113,6 @@ func (d *Device) Apply(ctx context.Context, cfg *awgconf.Config, fwmark int, end
 		return fmt.Errorf("применение конфигурации: %w", err)
 	}
 	return nil
-}
-
-// SetEndpoint hot-swaps the endpoint of a peer (base64 public key).
-func (d *Device) SetEndpoint(pubB64, ipport string) error {
-	h, err := awgconf.KeyHex(pubB64)
-	if err != nil {
-		return err
-	}
-	return d.dev.IpcSet(fmt.Sprintf("public_key=%s\nupdate_only=true\nendpoint=%s\n", h, ipport))
 }
 
 // Close stops the device (and closes its TUN).
@@ -307,6 +300,12 @@ func ResolveEndpoints(ctx context.Context, cfg *awgconf.Config) (map[int]string,
 		eps[i] = ep
 	}
 	return eps, nil
+}
+
+// InterfaceExists reports whether the kernel has a network device.
+func InterfaceExists(name string) bool {
+	_, err := net.InterfaceByName(name)
+	return err == nil
 }
 
 // Rebind moves the device to a fresh random local UDP port. Useful when a

@@ -2,6 +2,9 @@ package manager
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -122,6 +125,42 @@ func TestUpdateReappliesOnlyRealChanges(t *testing.T) {
 	}
 }
 
+func TestAddressFollowsEdit(t *testing.T) {
+	m, w := newWorld(t)
+	started(t, m)
+	edit := func(jc string) {
+		t.Helper()
+		if _, err := m.Update("t1", TunnelPatch{Overrides: map[string]string{"jc": jc}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit("6")
+	if a := w.dev("awg0").addrs; len(a) != 1 || a[0].String() != "172.16.0.2/32" {
+		t.Fatalf("addresses %v", a)
+	}
+	w.set(func() { w.addrErr = errors.New("no permission") })
+	edit("7")
+	if logged(m, "no permission") != 1 {
+		t.Fatalf("a lost address is not reported: %v", messages(m))
+	}
+}
+
+func TestNewTunnelsGetFreeNames(t *testing.T) {
+	m, w := newWorld(t)
+	putWarp(t, m, false) // awg0
+	w.present = map[string]bool{"awg1": true}
+	a, freeA := m.reserveIface()
+	b, freeB := m.reserveIface()
+	if a != "awg2" || b != "awg3" {
+		t.Fatalf("%s, %s", a, b)
+	}
+	freeA()
+	freeB()
+	if c, _ := m.reserveIface(); c != "awg2" {
+		t.Fatalf("%s after the first was given back", c)
+	}
+}
+
 func TestBadEditIsNotSaved(t *testing.T) {
 	m, w := newWorld(t)
 	started(t, m)
@@ -232,7 +271,7 @@ func TestReplaceImportedConfig(t *testing.T) {
 // The same life cycle on real AmneziaWG devices.
 func TestRealDevice(t *testing.T) {
 	m, _ := newWorld(t)
-	m.open = func(ctx context.Context, iface string, cfg *awgconf.Config, fwmark int) (device, error) {
+	m.net.open = func(ctx context.Context, iface string, cfg *awgconf.Config, fwmark uint32) (device, error) {
 		return engine.Open(ctx, iface, memtun.New(1280), cfg, fwmark, nil, true)
 	}
 	started(t, m)
@@ -248,6 +287,59 @@ func TestRealDevice(t *testing.T) {
 	}
 	if err := m.SetEnabled("t1", false); err != nil || view(m).Status != "down" {
 		t.Fatalf("%v, status %q", err, view(m).Status)
+	}
+}
+
+func TestStartAll(t *testing.T) {
+	m, w := newWorld(t)
+	for i, on := range []bool{true, false, true} {
+		tun := putWarp(t, m, on)
+		tun.ID, tun.Iface = fmt.Sprint("x", i), fmt.Sprint("awg", i)
+		if err := m.st.PutTunnel(tun); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Delete("t1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start("x0"); err != nil { // the user was faster
+		t.Fatal(err)
+	}
+	if v := m.Views(); v[0].Status != "up" || v[1].Status != "down" || v[2].Status != "starting" {
+		t.Fatalf("%s %s %s before their turn", v[0].Status, v[1].Status, v[2].Status)
+	}
+	m.StartAll()
+	w.set(func() {
+		if w.opens != 2 || w.devs["awg0"] == nil || w.devs["awg1"] != nil || w.devs["awg2"] == nil {
+			t.Fatalf("%d opens, devices %v", w.opens, w.devs)
+		}
+	})
+}
+
+func TestListenAddressIsTried(t *testing.T) {
+	m, _ := newWorld(t)
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	// the panel had to open somewhere else than the settings say
+	own, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer own.Close()
+	m.PanelOpened(own.Addr().String())
+	s := m.st.Settings()
+	for _, bad := range []string{busy.Addr().String(), "192.0.2.1:2223", "192.0.2.1:2299"} {
+		s.Listen = bad
+		if _, err := m.ChangeSettings(s); err == nil || m.st.Settings().Listen != ":2223" {
+			t.Errorf("%s: err %v, saved %s", bad, err, m.st.Settings().Listen)
+		}
+	}
+	s.Listen = own.Addr().String() // so its own port is not "busy"
+	if warns, err := m.ChangeSettings(s); err != nil || len(warns) == 0 {
+		t.Fatalf("%v %v", warns, err)
 	}
 }
 

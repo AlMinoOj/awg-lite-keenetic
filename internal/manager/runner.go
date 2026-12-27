@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -20,16 +21,26 @@ type device interface {
 	LastHandshake() time.Time
 	Stats() ([]engine.PeerStats, error)
 	// Apply replaces the config; endpoints are the resolved peer addresses.
-	Apply(ctx context.Context, cfg *awgconf.Config, fwmark int, endpoints map[int]string) error
+	Apply(ctx context.Context, cfg *awgconf.Config, fwmark uint32, endpoints map[int]string) error
 	// Rebind moves the device to a new random local port.
 	Rebind() error
 	Close()
 }
 
-// openFunc creates a tunnel's interface and brings its device up.
-type openFunc func(ctx context.Context, iface string, cfg *awgconf.Config, fwmark int) (device, error)
+// network is everything the manager does to the router's network, apart from
+// pings and WARP searches. Tests replace it.
+type network struct {
+	// open creates a tunnel's interface and brings its device up.
+	open func(ctx context.Context, iface string, cfg *awgconf.Config, fwmark uint32) (device, error)
+	// resolve looks up the peer endpoints. It may take many seconds.
+	resolve  func(ctx context.Context, cfg *awgconf.Config) (map[int]string, error)
+	setAddrs func(iface string, addrs []netip.Prefix) error
+	exists   func(iface string) bool
+}
 
-func openKernel(ctx context.Context, iface string, cfg *awgconf.Config, fwmark int) (device, error) {
+var routerNetwork = network{open: openKernel, resolve: engine.ResolveEndpoints, setAddrs: engine.SetAddrs, exists: engine.InterfaceExists}
+
+func openKernel(ctx context.Context, iface string, cfg *awgconf.Config, fwmark uint32) (device, error) {
 	tdev, err := engine.CreateKernelTun(iface, mtuOf(cfg), addrsOf(cfg))
 	if err != nil {
 		return nil, err
@@ -95,6 +106,18 @@ func (r *runner) Start() error {
 	return r.start(0)
 }
 
+// StartFirst is the start at boot: only if the tunnel is enabled and nobody
+// has started it yet.
+func (r *runner) StartFirst() error {
+	r.op.Lock()
+	defer r.op.Unlock()
+	t, ok := r.m.st.Tunnel(r.id)
+	if !ok || !t.Enabled || r.session() != nil || r.m.ctx.Err() != nil {
+		return nil
+	}
+	return r.start(0)
+}
+
 // Restart recreates the interface.
 func (r *runner) Restart() error {
 	r.op.Lock()
@@ -132,7 +155,9 @@ func (r *runner) SetEnabled(on bool) error {
 		return r.start(0)
 	}
 	r.stop()
-	r.m.ndmSetUp(t, false)
+	if err := r.m.kn.Down(r.m.ctx, t.Iface); err != nil {
+		r.m.logf(t.Name, "warn", "Keenetic: %v", err)
+	}
 	r.m.logf(t.Name, "info", "туннель остановлен")
 	return nil
 }
@@ -146,7 +171,11 @@ func (r *runner) Delete() error {
 		return errNoTunnel
 	}
 	r.stop()
-	r.m.ndmRemove(t)
+	if removed, err := r.m.kn.Remove(r.m.ctx, t.Iface); err != nil {
+		r.m.logf(t.Name, "warn", "Keenetic: %v", err)
+	} else if removed {
+		r.m.logf(t.Name, "info", "интерфейс %s удалён из Keenetic", t.Iface)
+	}
 	r.m.logf(t.Name, "info", "туннель удалён")
 	return r.m.st.DeleteTunnel(r.id)
 }
@@ -169,7 +198,7 @@ func (r *runner) Update(p TunnelPatch) ([]string, error) {
 	}
 	var eps map[int]string
 	if ch.wire { // nothing is saved that the device could not be given
-		if eps, err = engine.ResolveEndpoints(r.m.ctx, cfg); err != nil {
+		if eps, err = r.m.net.resolve(r.m.ctx, cfg); err != nil {
 			return warns, fmt.Errorf("%w; изменения не сохранены", err)
 		}
 	}
@@ -185,9 +214,9 @@ func (r *runner) Update(p TunnelPatch) ([]string, error) {
 		}
 		r.m.logf(t.Name, "info", "настройки применены")
 	}
-	if ch.firmware && cfgErr == nil && keenetic.RecOf(t.Iface) != "" && r.m.ndmOn() {
+	if ch.firmware && cfgErr == nil {
 		s := r.session()
-		if err := r.m.ndmPrepare(t, cfg, s != nil && s.dev != nil); err != nil {
+		if err := r.m.kn.Update(r.m.ctx, recordOf(t, cfg), s != nil && s.dev != nil); err != nil {
 			warns = append(warns, "Keenetic: "+err.Error())
 		}
 	}
@@ -214,6 +243,9 @@ func (r *runner) fill(v *TunnelView) {
 	s := r.cur
 	if s == nil {
 		r.mu.Unlock()
+		if v.Enabled {
+			v.Status = "starting" // its turn at boot has not come yet
+		}
 		return
 	}
 	v.Status, v.Error, v.HealStage = s.status, s.err, s.stage
@@ -266,10 +298,14 @@ func (r *runner) start(attempt int) error {
 		r.setSession(s)
 		return err
 	}
-	if err := m.ndmPrepare(t, cfg, true); err != nil {
+	err = m.kn.Up(m.ctx, recordOf(t, cfg))
+	if err != nil && !errors.Is(err, keenetic.ErrForeign) {
 		m.logf(t.Name, "warn", "Keenetic: %v", err)
+		err = nil
 	}
-	s.dev, err = m.open(s.ctx, t.Iface, cfg, m.st.Settings().Fwmark)
+	if err == nil { // else the device is somebody else's, do not touch it
+		s.dev, err = m.net.open(s.ctx, t.Iface, cfg, m.st.Settings().Mark())
+	}
 	if err != nil {
 		s.dev = nil
 		s.status, s.err = "error", err.Error()
@@ -335,7 +371,7 @@ func (r *runner) reconnect(t *store.Tunnel, cfg *awgconf.Config, eps map[int]str
 
 // push configures the device of s. It needs op.
 func (r *runner) push(ctx context.Context, s *session, t *store.Tunnel, cfg *awgconf.Config, eps map[int]string) error {
-	err := s.dev.Apply(ctx, cfg, r.m.st.Settings().Fwmark, eps)
+	err := s.dev.Apply(ctx, cfg, r.m.st.Settings().Mark(), eps)
 	if s.stale = err != nil; s.stale {
 		return err
 	}
@@ -344,7 +380,9 @@ func (r *runner) push(ctx context.Context, s *session, t *store.Tunnel, cfg *awg
 		s.health.Reset()
 	})
 	if addrs := addrsOf(cfg); len(addrs) > 0 {
-		_ = engine.SetAddrs(t.Iface, addrs)
+		if err := r.m.net.setAddrs(t.Iface, addrs); err != nil {
+			r.m.logf(t.Name, "warn", "адрес %s: %v", t.Iface, err)
+		}
 	}
 	return nil
 }

@@ -3,8 +3,10 @@ package store
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"awg-lite/internal/warp"
@@ -24,7 +26,7 @@ type Settings struct {
 	ProbeTarget     string  `json:"probe_target"`
 	ProbeCount      int     `json:"probe_count"`
 
-	Fwmark int `json:"fwmark"`
+	Fwmark int64 `json:"fwmark"` // 0 = none; see Mark
 
 	ScanPerPool       int      `json:"scan_per_pool"`
 	ScanConcurrency   int      `json:"scan_concurrency"`
@@ -105,6 +107,9 @@ func (s Settings) Check() error {
 			return errors.New("адрес веб-интерфейса: нужен вид :2223 или 192.168.1.1:2223")
 		}
 	}
+	if !fwmarkOK(s.Fwmark) {
+		return errors.New("fwmark: нужно число от 0 (выключено) до 4294967295")
+	}
 	if s.APIProxy != "" {
 		u, err := url.Parse(s.APIProxy)
 		if err != nil || u.Host == "" || u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h" {
@@ -114,27 +119,101 @@ func (s Settings) Check() error {
 	return nil
 }
 
+func fwmarkOK(m int64) bool { return m >= 0 && m <= math.MaxUint32 }
+
+// Mark is the fwmark of the tunnels' own sockets.
+func (s Settings) Mark() uint32 { return uint32(s.Fwmark) }
+
+// Limit is the valid range of a number in the settings.
+type Limit struct {
+	Min     float64 `json:"min"`
+	Max     float64 `json:"max"`
+	Default float64 `json:"default"`
+}
+
+// number is one numeric setting. This table is the only place that knows the
+// ranges: Normalize applies them, and the panel gets them through Limits.
+type number struct {
+	key, name string
+	i         *int // one of the two
+	f         *float64
+	Limit
+	zero float64 // what 0 and less become where they are not allowed
+}
+
+func (s *Settings) numbers() []number {
+	d := Defaults()
+	i := func(key, name string, v *int, def, lo, hi int) number {
+		return number{key: key, name: name, i: v, Limit: Limit{float64(lo), float64(hi), float64(def)}, zero: float64(def)}
+	}
+	loss := i("loss_max_pct", "порог потерь", &s.LossMaxPct, d.LossMaxPct, 1, 100)
+	loss.zero = 1 // here 0 has a meaning, "no loss at all"; elsewhere people type it for "as usual"
+	return []number{
+		i("interval_sec", "интервал проверки", &s.IntervalSec, d.IntervalSec, 1, 3600),
+		i("rtt_max_ms", "порог RTT", &s.RTTMaxMs, d.RTTMaxMs, 1, 60000),
+		{key: "rtt_factor", name: "RTT от базового", f: &s.RTTFactor, Limit: Limit{1, 1000, d.RTTFactor}, zero: d.RTTFactor},
+		loss,
+		i("handshake_max_sec", "возраст рукопожатия", &s.HandshakeMaxSec, d.HandshakeMaxSec, 1, 86400),
+		i("fail_count", "плохих проверок подряд", &s.FailCount, d.FailCount, 1, 1000),
+		i("cooldown_sec", "пауза между заменами", &s.CooldownSec, d.CooldownSec, 0, 86400),
+		i("probe_count", "пакетов на проверку", &s.ProbeCount, d.ProbeCount, 1, 100),
+		i("scan_per_pool", "хостов на подсеть", &s.ScanPerPool, d.ScanPerPool, 1, 50),
+		i("scan_concurrency", "параллельность сканера", &s.ScanConcurrency, d.ScanConcurrency, 1, 16),
+		i("scan_timeout_ms", "таймаут рукопожатия", &s.ScanTimeoutMs, d.ScanTimeoutMs, 100, 60000),
+		i("log_max_kb", "размер лога", &s.LogMaxKB, d.LogMaxKB, 64, 10240),
+		i("log_files", "файлов лога", &s.LogFiles, d.LogFiles, 1, 5),
+		i("events_max", "событий в панели", &s.EventsMax, d.EventsMax, 50, 2000),
+	}
+}
+
+// Limits returns the ranges by JSON key.
+func Limits() map[string]Limit {
+	out := map[string]Limit{"fwmark": {0, math.MaxUint32, 0}}
+	for _, n := range new(Settings).numbers() {
+		out[n.key] = n.Limit
+	}
+	return out
+}
+
+// fit moves the number into its range and returns a note if it had to.
+func (n number) fit() string {
+	v := 0.0
+	if n.i != nil {
+		v = float64(*n.i)
+	} else {
+		v = *n.f
+	}
+	good := min(max(v, n.Min), n.Max)
+	if v <= 0 && n.Min > 0 {
+		good = n.zero
+	}
+	if good == v {
+		return ""
+	}
+	if n.i != nil {
+		*n.i = int(good)
+	} else {
+		*n.f = good
+	}
+	text := func(x float64) string { return strconv.FormatFloat(x, 'f', -1, 64) }
+	return fmt.Sprintf("%s: %s заменено на %s", n.name, text(v), text(good))
+}
+
 // Normalize puts every value into its valid range and says what it changed.
 // Missing texts and lists silently become the defaults.
 func (s *Settings) Normalize() (fixed []string) {
 	d := Defaults()
-	within(&fixed, "интервал проверки", &s.IntervalSec, d.IntervalSec, 1, 3600)
-	within(&fixed, "порог RTT", &s.RTTMaxMs, d.RTTMaxMs, 1, 60000)
-	within(&fixed, "RTT от базового", &s.RTTFactor, d.RTTFactor, 1, 1000)
-	within(&fixed, "порог потерь", &s.LossMaxPct, 1, 1, 100) // 0 means "no loss at all"
-	within(&fixed, "возраст рукопожатия", &s.HandshakeMaxSec, d.HandshakeMaxSec, 1, 86400)
-	within(&fixed, "плохих проверок подряд", &s.FailCount, d.FailCount, 1, 1000)
-	within(&fixed, "пауза между заменами", &s.CooldownSec, d.CooldownSec, 0, 86400)
-	within(&fixed, "пакетов на проверку", &s.ProbeCount, d.ProbeCount, 1, 100)
-	within(&fixed, "хостов на подсеть", &s.ScanPerPool, d.ScanPerPool, 1, 50)
-	within(&fixed, "параллельность сканера", &s.ScanConcurrency, d.ScanConcurrency, 1, 16)
-	within(&fixed, "таймаут рукопожатия", &s.ScanTimeoutMs, d.ScanTimeoutMs, 100, 60000)
-	within(&fixed, "размер лога", &s.LogMaxKB, d.LogMaxKB, 64, 10240)
-	within(&fixed, "файлов лога", &s.LogFiles, d.LogFiles, 1, 5)
-	within(&fixed, "событий в панели", &s.EventsMax, d.EventsMax, 50, 2000)
-
+	for _, n := range s.numbers() {
+		if note := n.fit(); note != "" {
+			fixed = append(fixed, note)
+		}
+	}
 	if s.Listen == "" {
 		s.Listen = d.Listen
+	}
+	if !fwmarkOK(s.Fwmark) { // saved by an older version; no tunnel starts with it
+		s.Fwmark = 0
+		fixed = append(fixed, "fwmark: неверное значение убрано")
 	}
 	if s.ProbeTarget == "" || CheckProbeTarget(s.ProbeTarget) != nil {
 		s.ProbeTarget = d.ProbeTarget
@@ -159,18 +238,4 @@ func (s *Settings) Normalize() (fixed []string) {
 		fixed = append(fixed, "убрано из доменов для маски (не домены): "+strings.Join(bad, ", ")+more)
 	}
 	return fixed
-}
-
-// within moves *v into lo..hi and notes the change. Zero and less become def
-// where they are not allowed: people type 0 for "as usual", not for "as strict
-// as possible".
-func within[T int | float64](fixed *[]string, name string, v *T, def, lo, hi T) {
-	n := min(max(*v, lo), hi)
-	if *v <= 0 && lo > 0 {
-		n = def
-	}
-	if n != *v {
-		*fixed = append(*fixed, fmt.Sprintf("%s: %v заменено на %v", name, *v, n))
-		*v = n
-	}
 }

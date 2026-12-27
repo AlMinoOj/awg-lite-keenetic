@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -133,6 +134,42 @@ func TestHealGivesUpForNow(t *testing.T) {
 	}
 	w.set(func() { w.passes = always })
 	eventually(t, m, "it recovers by itself", func() bool { v := view(m); return v.Status == "up" && v.Error == "" })
+}
+
+// Far from Cloudflare every endpoint is over the limit. Replacing one slow
+// connection with another used to go on forever.
+func TestSlowEverywhereIsNotReplacedForever(t *testing.T) {
+	m, w := newWorld(t)
+	started(t, m)
+	w.set(func() { w.rtt = 400 * time.Millisecond })
+	eventually(t, m, "the healing gives up", func() bool { return logged(m, "замены быстрее нет") == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if v := view(m); logged(m, "самолечение: ") != 1 || stored(t, m).Warp.Endpoint != epOld || v.Status != "degraded" {
+		t.Fatalf("status %q\n%v", v.Status, messages(m))
+	}
+}
+
+// But if the tunnel is dead, a slow connection is what the user needs.
+func TestSlowReplacesDead(t *testing.T) {
+	m, w := newWorld(t)
+	started(t, m)
+	w.set(func() { w.rtt = 400 * time.Millisecond; w.passes = only(epNew) })
+	eventually(t, m, "a slow endpoint is taken", func() bool { return stored(t, m).Warp.Endpoint == epNew })
+	eventually(t, m, "and then left alone", func() bool { return logged(m, "замены быстрее нет") == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if n := logged(m, "самолечение: "); n != 2 || stored(t, m).Warp.Endpoint != epNew {
+		t.Fatalf("%d healings\n%v", n, messages(m))
+	}
+}
+
+// It was slow, healing gave up for a while, and then it died.
+func TestSlowThenDeadIsHealedAtOnce(t *testing.T) {
+	m, w := newWorld(t)
+	started(t, m)
+	w.set(func() { w.rtt = 400 * time.Millisecond })
+	eventually(t, m, "the advice about slow connections", func() bool { return strings.Contains(view(m).Error, "замены быстрее нет") })
+	w.set(func() { w.passes = only(epNew) })
+	eventually(t, m, "a replacement", func() bool { return stored(t, m).Warp.Endpoint == epNew })
 }
 
 func TestNoHealingWhenSwitchedOff(t *testing.T) {
@@ -398,5 +435,33 @@ func TestCancelCreateWarp(t *testing.T) {
 	eventually(t, m, "the job ends", func() bool { return m.Jobs()[0].Status == "error" })
 	if e := m.Jobs()[0].Error; e != "отменено" || len(m.st.Tunnels()) != 0 {
 		t.Fatalf("error %q, %d tunnels", e, len(m.st.Tunnels()))
+	}
+}
+
+func TestDiagnose(t *testing.T) {
+	m, w := newWorld(t)
+	w.passes = func(c *awgconf.Config, _ int) bool { return warp.MaskKind(c.Interface.AWG["i1"]) == warp.MaskWebRTC }
+	var said []string
+	say := func(s string) { said = append(said, s) }
+	set := m.st.Settings()
+	f, err := diagnose(m.ctx, set, "", m.probe, m.find, say)
+	if err != nil || f.Mask != "WebRTC" {
+		t.Fatalf("%v, %v", f, err)
+	}
+	text := strings.Join(said, "\n")
+	for _, part := range []string{"регистрация аккаунта", "(QUIC)…", "(WebRTC)…", "работает"} {
+		if !strings.Contains(text, part) {
+			t.Errorf("%q is not in:\n%s", part, text)
+		}
+	}
+	w.set(func() { w.passes = func(*awgconf.Config, int) bool { return false } })
+	if _, err := diagnose(m.ctx, set, "awg3.0", m.probe, m.find, say); err == nil {
+		t.Fatal("no error although nothing works")
+	}
+	if _, err := diagnose(m.ctx, set, "nope", m.probe, m.find, say); err == nil {
+		t.Fatal("unknown profile accepted")
+	}
+	if len(m.st.Tunnels()) != 0 {
+		t.Fatal("the diagnosis made a tunnel")
 	}
 }

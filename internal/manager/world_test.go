@@ -32,8 +32,10 @@ type world struct {
 	// (from 0), gets through.
 	passes    func(cfg *awgconf.Config, port int) bool
 	onPing    func()
-	applyErrs int           // how many applies still fail
-	rtt       time.Duration // of a ping
+	applyErrs int             // how many applies still fail
+	rtt       time.Duration   // of a ping
+	present   map[string]bool // devices made by others
+	addrErr   error
 }
 
 type fakeDev struct {
@@ -43,9 +45,10 @@ type fakeDev struct {
 	port    int
 	applies int
 	hs      time.Time
+	addrs   []netip.Prefix
 }
 
-func (w *world) open(_ context.Context, iface string, cfg *awgconf.Config, _ int) (device, error) {
+func (w *world) open(_ context.Context, iface string, cfg *awgconf.Config, _ uint32) (device, error) {
 	w.mu.Lock()
 	w.opens++
 	if w.openErrs > 0 {
@@ -63,6 +66,39 @@ func (w *world) open(_ context.Context, iface string, cfg *awgconf.Config, _ int
 	w.mu.Unlock()
 	time.Sleep(5 * time.Millisecond) // widen the window for overlapping commands
 	return d, nil
+}
+
+func (w *world) resolve(_ context.Context, cfg *awgconf.Config) (map[int]string, error) {
+	eps := map[int]string{}
+	for i, p := range cfg.Peers {
+		if strings.Contains(p.Endpoint, "invalid") {
+			return nil, errors.New("no such host")
+		}
+		ep, err := engine.ResolveEndpoint(context.Background(), p.Endpoint) // an address: no lookup
+		if err != nil {
+			return nil, err
+		}
+		eps[i] = ep
+	}
+	return eps, nil
+}
+
+func (w *world) exists(iface string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.devs[iface] != nil || w.present[iface]
+}
+
+func (w *world) setAddrs(iface string, addrs []netip.Prefix) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.addrErr != nil {
+		return w.addrErr
+	}
+	if d := w.devs[iface]; d != nil {
+		d.addrs = addrs
+	}
+	return nil
 }
 
 func (d *fakeDev) shake() {
@@ -83,7 +119,7 @@ func (d *fakeDev) Stats() ([]engine.PeerStats, error) {
 	return []engine.PeerStats{{PublicKey: d.cfg.Peers[0].PublicKey, Endpoint: epOld}}, nil
 }
 
-func (d *fakeDev) Apply(ctx context.Context, cfg *awgconf.Config, _ int, eps map[int]string) error {
+func (d *fakeDev) Apply(ctx context.Context, cfg *awgconf.Config, _ uint32, eps map[int]string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -138,13 +174,14 @@ func (w *world) ping(ctx context.Context, iface string, _, _ netip.Addr, count i
 }
 
 // scan passes a candidate exactly when a real device with its config would.
-func (w *world) scan(_ context.Context, id warp.Identity, cs []warp.Candidate, _ warp.ScanOptions) []warp.Result {
+func (w *world) scan(_ context.Context, id warp.Identity, cs []warp.Candidate, o warp.ScanOptions) []warp.Result {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var ok, bad []warp.Result
 	for _, c := range cs {
 		if w.passes(c.Recipe.Config(id, c.Endpoint, 1280), 0) {
-			ok = append(ok, warp.Result{Candidate: c, OK: true, Handshake: 10, RTT: 20})
+			rtt := float64(w.rtt.Milliseconds())
+			ok = append(ok, warp.Result{Candidate: c, OK: true, Slow: rtt > o.Limits.RTT, Handshake: 10, RTT: rtt})
 		} else {
 			bad = append(bad, warp.Result{Candidate: c, Loss: 1})
 		}
@@ -185,9 +222,9 @@ func newWorld(t *testing.T) (*Manager, *world) {
 	w := &world{devs: map[string]*fakeDev{}, passes: always, rtt: 20 * time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := newManager(ctx, st)
-	m.open = w.open
+	m.net = network{open: w.open, resolve: w.resolve, exists: w.exists, setAddrs: w.setAddrs}
 	m.probe = health.Prober{Ping: w.ping, Lookup: engine.LookupIPv4, Hold: time.Millisecond}
-	m.find = warp.Finder{Scan: w.scan, Register: func(context.Context, warp.APIOptions, func(string, ...any)) (*warp.Account, error) {
+	m.find = &warp.Finder{Scan: w.scan, Register: func(context.Context, warp.APIOptions, func(string, ...any)) (*warp.Account, error) {
 		return &warp.Account{ID: "acc", PrivateKey: testKey(t), PeerKey: warp.PeerPublicKey, AddrV4: "172.16.0.2"}, nil
 	}}
 	m.time = timing{grace: 20 * time.Millisecond, port: 5 * time.Millisecond, retry: []time.Duration{10 * time.Millisecond}}

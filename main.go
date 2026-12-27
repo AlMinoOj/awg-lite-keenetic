@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -11,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -28,30 +28,28 @@ func main() {
 	listen := flag.String("listen", "", "адрес веб-интерфейса (переопределяет настройку)")
 	verbose := flag.Bool("v", false, "подробный лог amneziawg-go")
 	showVer := flag.Bool("version", false, "показать версию")
-	scan := flag.Bool("scan", false, "диагностика: зарегистрировать временный аккаунт WARP, просканировать эндпоинты и выйти")
-	scanProfile := flag.String("profile", "", "профиль для -scan (по умолчанию все по очереди)")
-	scanPer := flag.Int("per", 1, "хостов на подсеть для -scan")
-	probeRescan := flag.Bool("rescan", false, "для -probe: сначала найти рабочий эндпоинт сканером, затем переподключаться к нему")
-	probeSus := flag.String("sustain", "", "для -probe: проверить удержание трафика, профили через запятую или all")
-	probeEP := flag.String("ep", "", "эндпоинт для -probe (по умолчанию из туннеля)")
+	scan := flag.Bool("scan", false, "проверить, работает ли WARP с этого роутера, и выйти (туннели не затрагиваются)")
+	scanProfile := flag.String("profile", "", "с какого профиля начать -scan")
 	logPath := flag.String("log", "", "файл лога с ротацией по размеру (по умолчанию stdout)")
-	probe := flag.String("probe", "", "диагностика: проверить рукопожатие туннеля (имя или интерфейс) с разными TUN/bind и выйти")
 	flag.Parse()
 	engine.ManageMemory()
 	if *showVer {
 		fmt.Println("awg-lite", version)
 		return
 	}
-	if *probe != "" {
-		engine.Verbose = *verbose
-		os.Exit(runProbe(*dir, *probe, *probeEP, *probeRescan, *probeSus))
-	}
 	if *scan {
-		os.Exit(runScan(*scanProfile, *scanPer))
+		os.Exit(runScan(*dir, *scanProfile))
 	}
 	engine.Verbose = *verbose
 	web.Version = version
 	log.SetFlags(log.LstdFlags)
+
+	_ = os.MkdirAll(*dir, 0o700)
+	lock, busy := lockDir(filepath.Join(*dir, "lock"))
+	if busy {
+		log.Fatalf("awg-lite уже запущен с каталогом %s", *dir)
+	}
+	defer runtime.KeepAlive(lock)
 
 	st, err := store.Open(filepath.Join(*dir, "state.json"))
 	if err != nil {
@@ -79,16 +77,13 @@ func main() {
 	defer stop()
 
 	m := manager.New(ctx, st)
-	m.StartAll()
-
-	srv := &http.Server{Addr: addr, Handler: web.Handler(m), ReadHeaderTimeout: 10 * time.Second}
-	go func() {
-		log.Printf("awg-lite %s: веб-интерфейс на %s", version, addr)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("веб-сервер: %v", err)
-			stop()
-		}
-	}()
+	m.Migrate() // before the panel lets anyone edit the tunnels
+	m.Note("info", "awg-lite "+version)
+	srv := &http.Server{Handler: web.Handler(m), ReadHeaderTimeout: 10 * time.Second}
+	p := panel{addr: addr, fallback: store.Defaults().Listen, retry: 5 * time.Second, patience: time.Minute, note: m.Note, opened: m.PanelOpened}
+	go p.serve(ctx, srv)
+	// after the panel: without DNS a start can take a long time
+	go m.StartAll()
 
 	<-ctx.Done()
 	log.Print("остановка…")

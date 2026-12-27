@@ -378,7 +378,7 @@ func (c *Config) Render() string {
 // DeviceUAPI renders the device-level part of a UAPI "set" (private key, all
 // AWG params). Every known param is written: unset params are reset to zero, so
 // switching profiles on a live device never leaves stale values behind.
-func (c *Config) DeviceUAPI(fwmark int) (string, error) {
+func (c *Config) DeviceUAPI(fwmark uint32) (string, error) {
 	var b strings.Builder
 	pk, err := KeyHex(c.Interface.PrivateKey)
 	if err != nil {

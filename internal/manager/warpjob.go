@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"awg-lite/internal/health"
 	"awg-lite/internal/store"
 	"awg-lite/internal/warp"
 )
@@ -18,7 +19,7 @@ type Job struct {
 	Kind     string        `json:"kind"`
 	Status   string        `json:"status"` // running, done, error
 	Stage    string        `json:"stage"`
-	Progress string        `json:"progress"`
+	Progress warp.Progress `json:"progress"`
 	Error    string        `json:"error,omitempty"`
 	TunnelID string        `json:"tunnel_id,omitempty"`
 	Results  []warp.Result `json:"results,omitempty"`
@@ -30,12 +31,7 @@ type Job struct {
 // brings up a new tunnel. Runs as a background job; returns its ID.
 func (m *Manager) CreateWarp(name, profile, maskMode string, overrides map[string]string) (string, error) {
 	set := m.st.Settings()
-	if profile == "" {
-		profile = warp.DefaultProfile
-	}
-	if profile == "auto" || warp.IsLegacy(profile) {
-		profile = warp.RotationOrder("", set.RotateProfiles)[0] // never empty, see Normalize
-	}
+	profile = startProfile(profile, set)
 	ov, server, err := warp.ParseOverrides(overrides)
 	if err != nil {
 		return "", err
@@ -73,11 +69,61 @@ func (m *Manager) CreateWarp(name, profile, maskMode string, overrides map[strin
 	return j.ID, nil
 }
 
-func (m *Manager) createWarp(ctx context.Context, j *Job, name, iface string, recipe warp.Recipe, set store.Settings) (string, error) {
-	s := m.newSearch(ctx, set, name)
+// startProfile is the profile a search for a new tunnel begins with.
+func startProfile(profile string, set store.Settings) string {
+	if profile == "" {
+		return warp.DefaultProfile
+	}
+	if profile == "auto" || warp.IsLegacy(profile) {
+		return warp.RotationOrder("", set.RotateProfiles)[0] // never empty, see Normalize
+	}
+	return profile
+}
+
+// Diagnose makes the search of CreateWarp without creating a tunnel and tells
+// how it goes, line by line.
+func Diagnose(ctx context.Context, set store.Settings, profile string, say func(string)) (*warp.Found, error) {
+	return diagnose(ctx, set, profile, health.NewProber(), warp.NewFinder(), say)
+}
+
+func diagnose(ctx context.Context, set store.Settings, profile string, probe health.Prober, find *warp.Finder, say func(string)) (*warp.Found, error) {
+	recipe, err := warp.NewRecipe(startProfile(profile, set), warp.MaskAuto, nil, set.MaskDomains)
+	if err != nil {
+		return nil, err
+	}
+	s := newSearch(ctx, set, probe, func(f string, a ...any) { say(fmt.Sprintf(f, a...)) })
 	s.Recipe = recipe
-	s.Stage = func(stage, progress string) {
-		m.jobUpdate(j, func(j *Job) { j.Stage, j.Progress = stage, progress })
+	stage := ""
+	s.Stage = func(now string, p warp.Progress) {
+		if now != stage {
+			stage = now
+			say(now + "…")
+		}
+		if p.Total > 0 && (p.Done == p.Total || p.Done%20 == 0) {
+			say("  " + p.String())
+		}
+	}
+	var best []warp.Result
+	s.Results = func(res []warp.Result) { best = res }
+	f, err := find.Find(ctx, s)
+	for _, r := range best[:min(len(best), 8)] {
+		verdict := "работает"
+		if r.Slow {
+			verdict = "работает, но RTT выше порога"
+		}
+		if !r.OK {
+			verdict = r.Err
+		}
+		say(fmt.Sprintf("  %-22s %-7s рукопожатие %4.0f мс  RTT %4.0f мс  потери %3.0f%%  %s", r.Endpoint, r.Profile, r.Handshake, r.RTT, r.Loss*100, verdict))
+	}
+	return f, err
+}
+
+func (m *Manager) createWarp(ctx context.Context, j *Job, name, iface string, recipe warp.Recipe, set store.Settings) (string, error) {
+	s := newSearch(ctx, set, m.probe, m.logTo(name))
+	s.Recipe = recipe
+	s.Stage = func(stage string, p warp.Progress) {
+		m.jobUpdate(j, func(j *Job) { j.Stage, j.Progress = stage, p })
 	}
 	s.Results = func(res []warp.Result) {
 		m.jobUpdate(j, func(j *Job) { j.Results = res })
@@ -94,7 +140,7 @@ func (m *Manager) createWarp(ctx context.Context, j *Job, name, iface string, re
 	if err := m.st.PutTunnel(t); err != nil {
 		return "", err
 	}
-	m.logf(name, "info", "найден эндпоинт %s", describe(f))
+	m.logf(name, "info", "найден эндпоинт %s", f)
 	if err := m.Start(t.ID); err != nil {
 		return t.ID, fmt.Errorf("туннель сохранён, но не запустился: %w", err)
 	}
@@ -103,7 +149,7 @@ func (m *Manager) createWarp(ctx context.Context, j *Job, name, iface string, re
 
 // newSearch fills in what every search for a WARP connection takes from the
 // settings.
-func (m *Manager) newSearch(ctx context.Context, set store.Settings, tunnel string) warp.Search {
+func newSearch(ctx context.Context, set store.Settings, probe health.Prober, logf func(string, ...any)) warp.Search {
 	ports := append([]int(nil), warp.PrimaryPorts...)
 	if set.ScanExtendedPorts {
 		ports = append(ports, warp.ExtendedPorts...)
@@ -114,22 +160,14 @@ func (m *Manager) newSearch(ctx context.Context, set store.Settings, tunnel stri
 		Options: warp.ScanOptions{
 			Concurrency: set.ScanConcurrency,
 			Timeout:     time.Duration(set.ScanTimeoutMs) * time.Millisecond,
-			PingTarget:  m.probe.Target(ctx, set.ProbeTarget),
-			PingCount:   4,
-			Fwmark:      set.Fwmark,
-			MaxLoss:     float64(set.LossMaxPct) / 100,
+			PingTarget:  probe.Target(ctx, set.ProbeTarget),
+			PingCount:   set.ProbeCount,
+			Fwmark:      set.Mark(),
+			Limits:      limitsOf(set),
+			Hold:        probe.Hold,
 		},
-		Logf: func(f string, a ...any) { m.logf(tunnel, "info", f, a...) },
+		Logf: logf,
 	}
-}
-
-// describe is a found connection in one log line.
-func describe(f *warp.Found) string {
-	mask := ""
-	if f.Mask != "" {
-		mask = ", маска " + f.Mask
-	}
-	return fmt.Sprintf("%s (профиль %s%s, RTT %.0f мс, потери %.0f%%)", f.Endpoint, f.Recipe.Profile, mask, f.RTT, f.Loss*100)
 }
 
 func serverSideNote(params []string) string {

@@ -3,16 +3,20 @@ package warp
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"awg-lite/internal/awgconf"
 	"awg-lite/internal/engine"
+	"awg-lite/internal/health"
 	"awg-lite/internal/memtun"
+	"awg-lite/internal/pkt"
 )
 
 // IPv4 pools and ports (from vernette/warpscout).
@@ -66,6 +70,14 @@ func (a *Account) Identity() Identity {
 	return Identity{PrivateKey: a.PrivateKey, PeerKey: a.PeerKey, AddrV4: a.AddrV4}
 }
 
+// cidr is the tunnel address with its mask; the registration gives a bare one.
+func (id Identity) cidr() string {
+	if strings.Contains(id.AddrV4, "/") {
+		return id.AddrV4
+	}
+	return id.AddrV4 + "/32"
+}
+
 // Candidate is one endpoint+recipe combination.
 type Candidate struct {
 	Endpoint string `json:"endpoint"`
@@ -78,6 +90,7 @@ type Candidate struct {
 type Result struct {
 	Candidate
 	OK        bool    `json:"ok"`
+	Slow      bool    `json:"slow,omitempty"` // works, but over the RTT limit
 	Handshake float64 `json:"handshake_ms"`
 	RTT       float64 `json:"rtt_ms"`
 	Loss      float64 `json:"loss"`
@@ -91,13 +104,10 @@ type ScanOptions struct {
 	PingTarget  netip.Addr
 	PingCount   int
 	Want        int // stop after this many good results (0 = scan all)
-	Fwmark      int
-	MaxLoss     float64
-	// Hold: after the first successful ping, wait until this long after the
-	// handshake and ping again. Some DPI lets a WireGuard flow run for a few
-	// seconds and then cuts it. 0 = default 8 s, <0 = off.
-	Hold     time.Duration
-	Progress func(done, total, good int)
+	Fwmark      uint32
+	Limits      health.Limits // what a good result is
+	Hold        time.Duration // see health.Limits.Try; 0 = default
+	Progress    func(done, total, good int)
 }
 
 // Scan probes candidates in parallel using in-memory devices and returns
@@ -115,11 +125,11 @@ func Scan(ctx context.Context, id Identity, cands []Candidate, o ScanOptions) []
 	if o.PingCount <= 0 {
 		o.PingCount = 4
 	}
-	if o.MaxLoss == 0 {
-		o.MaxLoss = 0.5
+	if o.Limits == (health.Limits{}) {
+		o.Limits = health.Limits{Loss: 0.5, RTT: math.MaxFloat64}
 	}
 	if o.Hold == 0 {
-		o.Hold = 8 * time.Second
+		o.Hold = health.Hold
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -128,6 +138,7 @@ func Scan(ctx context.Context, id Identity, cands []Candidate, o ScanOptions) []
 		mu      sync.Mutex
 		results []Result
 		good    int
+		slow    int
 		done    int
 	)
 	jobs := make(chan Candidate)
@@ -141,13 +152,17 @@ func Scan(ctx context.Context, id Identity, cands []Candidate, o ScanOptions) []
 				mu.Lock()
 				results = append(results, r)
 				done++
-				if r.OK {
+				switch {
+				case r.OK && r.Slow:
+					slow++
+				case r.OK:
 					good++
 				}
 				if o.Progress != nil {
-					o.Progress(done, len(cands), good)
+					o.Progress(done, len(cands), good+slow)
 				}
-				if o.Want > 0 && good >= o.Want {
+				// where everything is slow, looking on would take minutes
+				if o.Want > 0 && (good >= o.Want || slow >= 3*o.Want) {
 					cancel()
 				}
 				mu.Unlock()
@@ -169,10 +184,14 @@ feed:
 	return results
 }
 
-// Better orders results: OK first, then by loss, then by RTT.
+// Better orders results: OK first, then those within the RTT limit, then by
+// loss, then by RTT.
 func Better(a, b Result) bool {
 	if a.OK != b.OK {
 		return a.OK
+	}
+	if a.Slow != b.Slow {
+		return b.Slow
 	}
 	if a.Loss != b.Loss {
 		return a.Loss < b.Loss
@@ -184,12 +203,8 @@ func Better(a, b Result) bool {
 func buildConfig(id Identity, endpoint string, params map[string]string, keepalive string, mtu int) *awgconf.Config {
 	cfg := &awgconf.Config{}
 	cfg.Interface.PrivateKey = id.PrivateKey
-	addr := id.AddrV4
-	if addr != "" && !containsSlash(addr) {
-		addr += "/32"
-	}
-	if addr != "" {
-		cfg.Interface.Address = []string{addr}
+	if id.AddrV4 != "" {
+		cfg.Interface.Address = []string{id.cidr()}
 	}
 	cfg.Interface.DNS = []string{"1.1.1.1", "1.0.0.1"}
 	if mtu <= 0 {
@@ -212,22 +227,13 @@ func buildConfig(id Identity, endpoint string, params map[string]string, keepali
 	return cfg
 }
 
-func containsSlash(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] == '/' {
-			return true
-		}
-	}
-	return false
-}
-
 func probe(ctx context.Context, id Identity, c Candidate, o ScanOptions) Result {
 	r := Result{Candidate: c}
 	if ctx.Err() != nil {
 		r.Err = "отменено"
 		return r
 	}
-	src, err := netip.ParsePrefix(withMask(id.AddrV4))
+	src, err := netip.ParsePrefix(id.cidr())
 	if err != nil {
 		r.Err = "адрес: " + err.Error()
 		return r
@@ -245,41 +251,10 @@ func probe(ctx context.Context, id Identity, c Candidate, o ScanOptions) Result 
 		r.Err = err.Error()
 		return r
 	}
-	hsAt := time.Now()
 	r.Handshake = float64(hs.Microseconds()) / 1000
-	pr := mt.Ping(ctx, src.Addr(), o.PingTarget, o.PingCount, 200*time.Millisecond, 1500*time.Millisecond)
-	r.Loss = pr.Loss()
-	r.RTT = float64(pr.AvgRTT().Microseconds()) / 1000
-	if pr.Recv == 0 {
-		r.Err = "рукопожатие есть, но трафик не проходит"
-		return r
-	}
-	r.OK = r.Loss <= o.MaxLoss
-	if !r.OK {
-		r.Err = fmt.Sprintf("потери %.0f%%", r.Loss*100)
-		return r
-	}
-	if o.Hold > 0 {
-		if wait := o.Hold - time.Since(hsAt); wait > 0 {
-			select {
-			case <-time.After(wait):
-			case <-ctx.Done():
-				r.OK, r.Err = false, "отменено"
-				return r
-			}
-		}
-		pr2 := mt.Ping(ctx, src.Addr(), o.PingTarget, 3, 200*time.Millisecond, 1500*time.Millisecond)
-		if pr2.Recv == 0 {
-			r.OK = false
-			r.Err = fmt.Sprintf("обрыв через %.0f с (вероятно, DPI)", o.Hold.Seconds())
-		}
-	}
+	t := o.Limits.Try(ctx, o.Hold, o.PingCount, func(n int) (pkt.PingResult, error) {
+		return mt.Ping(ctx, src.Addr(), o.PingTarget, n, health.PingInterval, health.PingTimeout), nil
+	})
+	r.OK, r.Slow, r.Loss, r.RTT, r.Err = t.Works, t.Slow, t.Loss, t.RTT, t.Problem
 	return r
-}
-
-func withMask(a string) string {
-	if containsSlash(a) {
-		return a
-	}
-	return a + "/32"
 }

@@ -82,7 +82,6 @@ func readJSON(r *http.Request, v any) error {
 type paramView struct {
 	Conf       string `json:"conf"`
 	UAPI       string `json:"uapi"`
-	Kind       string `json:"kind"`
 	ServerSide bool   `json:"server_side"`
 	Version    string `json:"version"`
 }
@@ -90,7 +89,7 @@ type paramView struct {
 func (s *srv) state(w http.ResponseWriter, r *http.Request) {
 	var params []paramView
 	for _, p := range awgconf.Params {
-		params = append(params, paramView{p.Conf, p.UAPI, p.Kind, p.ServerSide, p.Version})
+		params = append(params, paramView{p.Conf, p.UAPI, p.ServerSide, p.Version})
 	}
 	set := s.m.Store().Settings()
 	writeJSON(w, 200, map[string]any{
@@ -103,8 +102,12 @@ func (s *srv) state(w http.ResponseWriter, r *http.Request) {
 		"keenetic":     s.m.KeeneticInfo(),
 		"profiles":     warp.Profiles(),
 		"params":       params,
-		"signatures":   map[string]string{"QUIC": set.MaskDomains.QUICSignature(), "WebRTC": warp.WebRTCSignatures(1)[0], "DNS": warp.SigDNS, "STUN": warp.SigSTUN, "SIP": warp.SigSIP},
+		"signatures":   warp.Templates(set.MaskDomains),
 		"mask_default": warp.DefaultMaskDomains(),
+		// rules the panel follows but does not know by itself
+		"limits":          store.Limits(),
+		"masks":           warp.Masks(),
+		"default_profile": warp.DefaultProfile,
 	})
 }
 

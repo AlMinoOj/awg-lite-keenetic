@@ -11,12 +11,14 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"awg-lite/internal/awgconf"
 	"awg-lite/internal/health"
+	"awg-lite/internal/keenetic"
 	"awg-lite/internal/store"
 	"awg-lite/internal/warp"
 )
@@ -29,9 +31,9 @@ type Manager struct {
 	ctx context.Context
 
 	// the network; tests replace it
-	open  openFunc
+	net   network
 	probe health.Prober
-	find  warp.Finder
+	find  *warp.Finder
 	time  timing
 
 	mu        sync.Mutex
@@ -39,16 +41,18 @@ type Manager struct {
 	events    []Event
 	eventsMax int
 	jobs      map[string]*Job
+	panel     string          // where the panel is open
 	reserved  map[string]bool // interfaces of tunnels being created
 	allocMu   sync.Mutex      // serialises reserveIface
 
-	kn *ndm // Keenetic firmware integration
+	kn *keenetic.Interfaces // nil or inactive outside a Keenetic
 }
 
 // New creates a manager.
 func New(ctx context.Context, st *store.Store) *Manager {
 	m := newManager(ctx, st)
-	m.kn = newNDM(ctx)
+	m.kn = keenetic.Open(ctx, st.Settings().KeeneticOff, keenetic.System{Exists: m.net.exists, SetAddrs: m.net.setAddrs},
+		func(tunnel, msg string) { m.logf(tunnel, "warn", "Keenetic: %s", msg) })
 	m.applyLogSettings(st.Settings())
 	return m
 }
@@ -56,7 +60,7 @@ func New(ctx context.Context, st *store.Store) *Manager {
 func newManager(ctx context.Context, st *store.Store) *Manager {
 	return &Manager{
 		st: st, ctx: ctx,
-		open: openKernel, probe: health.NewProber(), find: warp.NewFinder(), time: defaultTiming,
+		net: routerNetwork, probe: health.NewProber(), find: warp.NewFinder(), time: defaultTiming,
 		runners: map[string]*runner{}, jobs: map[string]*Job{},
 	}
 }
@@ -140,14 +144,17 @@ func (m *Manager) Delete(id string) error {
 	return nil
 }
 
-// StartAll brings up every enabled tunnel.
+// StartAll brings up every enabled tunnel after awg-lite itself has started.
+// It may run while the panel is in use already: a tunnel the user has got to
+// first is left alone.
 func (m *Manager) StartAll() {
-	m.ndmMigrate()
 	for _, t := range m.st.Tunnels() {
-		if t.Enabled {
-			if err := m.Start(t.ID); err != nil {
-				m.logf(t.Name, "error", "запуск: %v", err)
-			}
+		r, err := m.runner(t.ID)
+		if err != nil {
+			continue
+		}
+		if err := r.StartFirst(); err != nil {
+			m.logf(t.Name, "error", "запуск: %v", err)
 		}
 	}
 }
@@ -163,7 +170,7 @@ func (m *Manager) StopAll() {
 	for _, r := range rs {
 		r.Stop()
 	}
-	m.ndmFlush()
+	m.kn.Close()
 }
 
 // ChangeSettings checks, saves and applies new settings. The warnings say what
@@ -174,6 +181,11 @@ func (m *Manager) ChangeSettings(ns store.Settings) (warns []string, err error) 
 		return nil, err
 	}
 	warns = ns.Normalize()
+	if ns.Listen != m.st.Settings().Listen {
+		if err := m.checkListen(ns.Listen); err != nil {
+			return nil, err
+		}
+	}
 	var old store.Settings
 	err = m.st.Update(func(st *store.State) error {
 		old, st.Settings = st.Settings, ns
@@ -193,6 +205,37 @@ func (m *Manager) ChangeSettings(ns store.Settings) (warns []string, err error) 
 		warns = append(warns, "регистрация туннелей в Keenetic изменится после перезапуска сервиса")
 	}
 	return warns, nil
+}
+
+// PanelOpened records the address the panel is open on. It is not always the
+// one in the settings.
+func (m *Manager) PanelOpened(addr string) {
+	m.mu.Lock()
+	m.panel = addr
+	m.mu.Unlock()
+}
+
+// checkListen makes sure the panel could open on a new address.
+func (m *Manager) checkListen(next string) error {
+	m.mu.Lock()
+	now := m.panel
+	m.mu.Unlock()
+	try := func(addr string) error {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("адрес веб-интерфейса %s не подходит: %w", next, err)
+		}
+		return l.Close()
+	}
+	host, port, err := net.SplitHostPort(next)
+	if err != nil {
+		return err
+	}
+	// the panel's own port is taken by the panel itself, so check the host alone
+	if _, p, _ := net.SplitHostPort(now); p == port {
+		return try(net.JoinHostPort(host, "0"))
+	}
+	return try(next)
 }
 
 // EffectiveConfig computes the config that runs on the device.
@@ -270,39 +313,35 @@ func (m *Manager) reserveIface() (iface string, release func()) {
 	}
 }
 
-func (m *Manager) reservedIfaces() map[string]bool {
+// usedIfaces lists the interfaces of all tunnels, also of those being created.
+func (m *Manager) usedIfaces() []string {
+	var out []string
+	for _, t := range m.st.Tunnels() {
+		out = append(out, t.Iface)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make(map[string]bool, len(m.reserved))
-	for k := range m.reserved {
-		out[k] = true
+	for iface := range m.reserved {
+		out = append(out, iface)
 	}
 	return out
 }
 
-// nextIface returns a free interface name: opkgtunN provided by the Keenetic
+// nextIface returns a free interface name: one provided by the Keenetic
 // firmware when the integration is on, else awgN.
 func (m *Manager) nextIface() string {
-	if m.ndmOn() {
-		if dev, err := m.ndmAlloc(nil); err == nil {
+	used := m.usedIfaces()
+	if m.kn.Enabled() {
+		dev, err := m.kn.Allocate(m.ctx, used)
+		if err == nil {
 			return dev
-		} else {
-			m.logf("", "warn", "Keenetic: %v; интерфейс будет без регистрации", err)
 		}
-	}
-	used := m.reservedIfaces()
-	for _, t := range m.st.Tunnels() {
-		used[t.Iface] = true
+		m.logf("", "warn", "Keenetic: %v; интерфейс будет без регистрации", err)
 	}
 	for i := 0; ; i++ {
-		n := fmt.Sprintf("awg%d", i)
-		if used[n] {
-			continue
+		if n := fmt.Sprintf("awg%d", i); !slices.Contains(used, n) && !m.net.exists(n) {
+			return n
 		}
-		if _, err := net.InterfaceByName(n); err == nil {
-			continue
-		}
-		return n
 	}
 }
 

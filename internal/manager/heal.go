@@ -2,12 +2,12 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"time"
 
 	"awg-lite/internal/awgconf"
-	"awg-lite/internal/engine"
 	"awg-lite/internal/health"
 	"awg-lite/internal/store"
 	"awg-lite/internal/warp"
@@ -155,6 +155,9 @@ func (r *runner) check(s *session, set store.Settings) {
 		v = s.health.Observe(m, limitsOf(set))
 		if v.Bad {
 			s.status = "degraded"
+			if v.Worse {
+				s.err = "" // the advice about slow connections no longer applies
+			}
 		} else {
 			s.status, s.err = "up", ""
 		}
@@ -169,53 +172,63 @@ func (r *runner) check(s *session, set store.Settings) {
 	}
 }
 
+var errNotHealed = errors.New("самолечение не нашло рабочей замены, повтор позже")
+
 // heal replaces a bad connection and records how that went.
 func (r *runner) heal(s *session, w *work, reason string) {
 	defer w.cancel()
-	ok := false
+	err := errNotHealed
 	if t, found := r.m.st.Tunnel(r.id); found {
 		r.m.logf(t.Name, "warn", "самолечение: %s", reason)
-		ok = r.repair(s, w, t)
+		err = r.repair(s, w, t)
 	}
 	r.during(s, w, func() {
 		s.work, s.stage = nil, ""
-		s.health.Healed(ok, time.Now())
-		if ok {
-			s.status, s.err = "up", ""
-		} else {
-			s.status, s.err = "degraded", "самолечение не нашло рабочей замены, повтор позже"
+		o := health.Replaced
+		s.status, s.err = "up", ""
+		if err != nil {
+			o = health.NothingFound
+			if errors.Is(err, warp.ErrOnlySlow) {
+				o = health.NothingFaster
+			}
+			s.status, s.err = "degraded", err.Error()
 		}
+		s.health.Healed(o, time.Now())
 	})
 }
 
 // repair tries new local ports on the same endpoint (which also resolves its
 // name again) and then, for WARP, searches for another connection.
-func (r *runner) repair(s *session, w *work, t *store.Tunnel) bool {
+func (r *runner) repair(s *session, w *work, t *store.Tunnel) error {
 	m, set := r.m, r.m.st.Settings()
 	n, ok := r.tryPorts(s, w, "смена локального порта")
 	if w.ctx.Err() != nil {
-		return false
+		return errNotHealed
 	}
-	path, err := pathOf(t, set)
-	if ok && err == nil && m.probe.Works(w.ctx, path, limitsOf(set)) {
+	var now health.Trial // what the tunnel has with the old endpoint
+	if path, err := pathOf(t, set); ok && err == nil {
+		now = m.probe.Try(w.ctx, path, limitsOf(set))
+	}
+	if now.Good() {
 		m.logf(t.Name, "info", "восстановлено, помогло: %s", portNote(n))
-		return true
+		return nil
 	}
 	if w.ctx.Err() != nil {
-		return false
+		return errNotHealed
 	}
 	if t.Kind != "warp" || t.Warp == nil {
 		m.logf(t.Name, "warn", "не помогло: %s", portNote(n))
-		return false
+		return errNotHealed
 	}
 
 	r.setStage(s, w, "поиск эндпоинта")
-	q := m.newSearch(w.ctx, set, t.Name)
+	q := newSearch(w.ctx, set, m.probe, m.logTo(t.Name))
 	q.Account, q.Recipe = &t.Warp.Account, t.Warp.Recipe
 	q.Current, q.Good = t.Warp.Endpoint, t.Warp.GoodEndpoints
-	q.Stage = func(stage, progress string) {
-		if progress != "" {
-			stage += ": " + progress
+	q.NoSlow = now.Works // slow is better than nothing, but not than slow
+	q.Stage = func(stage string, p warp.Progress) {
+		if p.Total > 0 {
+			stage += ": " + p.String()
 		}
 		r.setStage(s, w, stage)
 	}
@@ -224,18 +237,21 @@ func (r *runner) repair(s *session, w *work, t *store.Tunnel) bool {
 		if w.ctx.Err() == nil {
 			m.logf(t.Name, "error", "самолечение не удалось: %v", err)
 		}
-		return false
+		if errors.Is(err, warp.ErrOnlySlow) {
+			return err // the user can do something about it
+		}
+		return errNotHealed
 	}
 	since := time.Now()
 	if err := r.adopt(s, w, f); err != nil {
 		if w.ctx.Err() == nil {
 			m.logf(t.Name, "error", "%s: %v", f.Why, err)
 		}
-		return false
+		return errNotHealed
 	}
-	m.logf(t.Name, "info", "%s: %s", f.Why, describe(f))
+	m.logf(t.Name, "info", "%s: %s", f.Why, f)
 	if waitHandshake(w.ctx, s.dev, since, m.time.port) {
-		return true
+		return nil
 	}
 	n, ok = r.tryPorts(s, w, "новый эндпоинт, смена локального порта")
 	if ok {
@@ -243,7 +259,10 @@ func (r *runner) repair(s *session, w *work, t *store.Tunnel) bool {
 	} else if w.ctx.Err() == nil {
 		m.logf(t.Name, "warn", "новый эндпоинт не отвечает, не помогло: %s", portNote(n))
 	}
-	return ok
+	if !ok {
+		return errNotHealed
+	}
+	return nil
 }
 
 // adopt saves a found connection and switches the running device to it.
@@ -286,7 +305,7 @@ func (r *runner) tryPorts(s *session, w *work, stage string) (n int, ok bool) {
 		return 0, false
 	}
 	// this may take many seconds without DNS, so not while holding op
-	eps, err := engine.ResolveEndpoints(w.ctx, cfg)
+	eps, err := r.m.net.resolve(w.ctx, cfg)
 	if w.ctx.Err() != nil {
 		return 0, false
 	}
@@ -336,7 +355,7 @@ func (r *runner) redial(s *session, w *work, cfg *awgconf.Config, eps map[int]st
 			return err
 		}
 	}
-	return s.dev.Apply(w.ctx, cfg, r.m.st.Settings().Fwmark, eps)
+	return s.dev.Apply(w.ctx, cfg, r.m.st.Settings().Mark(), eps)
 }
 
 // currentEndpoints returns the peer addresses the device uses now.

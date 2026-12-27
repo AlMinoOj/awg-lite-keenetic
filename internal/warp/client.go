@@ -6,13 +6,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	"awg-lite/internal/engine"
 )
 
 // APIOptions controls how the Cloudflare registration API is reached. The API
@@ -80,13 +81,13 @@ func newClient(o APIOptions, fragment bool) *http.Client {
 				return nil, err
 			}
 			// resolve with public DNS fallback
-			ips, err := lookupIPv4(ctx, host)
+			ips, err := engine.LookupIPv4(ctx, host)
 			if err != nil {
 				return nil, err
 			}
 			var lastErr error
 			for _, ip := range ips {
-				c, err := d.DialContext(ctx, "tcp4", net.JoinHostPort(ip, port))
+				c, err := d.DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), port))
 				if err != nil {
 					lastErr = err
 					continue
@@ -108,45 +109,6 @@ func newClient(o APIOptions, fragment bool) *http.Client {
 		}
 	}
 	return &http.Client{Transport: tr, Timeout: 20 * time.Second}
-}
-
-var lookupIPv4 = func(ctx context.Context, host string) ([]string, error) {
-	if ip := net.ParseIP(host); ip != nil {
-		return []string{host}, nil
-	}
-	try := func(r *net.Resolver) ([]string, error) {
-		c, cancel := context.WithTimeout(ctx, 4*time.Second)
-		defer cancel()
-		ips, err := r.LookupIP(c, "ip4", host)
-		if err != nil {
-			return nil, err
-		}
-		var out []string
-		for _, ip := range ips {
-			out = append(out, ip.String())
-		}
-		if len(out) == 0 {
-			return nil, errors.New("нет IPv4")
-		}
-		return out, nil
-	}
-	if ips, err := try(net.DefaultResolver); err == nil {
-		return ips, nil
-	}
-	var lastErr error
-	for _, srv := range []string{"1.1.1.1:53", "8.8.8.8:53", "77.88.8.8:53"} {
-		srv := srv
-		r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var dl net.Dialer
-			return dl.DialContext(ctx, "udp", srv)
-		}}
-		ips, err := try(r)
-		if err == nil {
-			return ips, nil
-		}
-		lastErr = err
-	}
-	return nil, fmt.Errorf("DNS %s: %w", host, lastErr)
 }
 
 // fragConn splits the first TLS record (the ClientHello) into several TLS

@@ -24,9 +24,9 @@ const (
 // Profile is a named WARP-compatible obfuscation preset.
 type Profile struct {
 	Name      string `json:"name"`
-	Version   string `json:"version"`
+	Version   string `json:"-"`
 	Desc      string `json:"desc"`
-	Keepalive string `json:"keepalive"`
+	Keepalive string `json:"-"`
 	// Legacy profiles still work for tunnels that use them, but are not
 	// offered in the UI, rotation or new tunnels.
 	Legacy bool `json:"-"`

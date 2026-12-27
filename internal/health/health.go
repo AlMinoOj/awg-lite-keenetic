@@ -53,7 +53,17 @@ type Verdict struct {
 	Sample
 	Degraded bool // this check made the tunnel count as broken
 	HealDue  bool // the tunnel is broken and may be healed now
+	Worse    bool // it was only slow when the last healing gave up; now it is dead
 }
+
+// Outcome is how a healing ended.
+type Outcome int
+
+const (
+	Replaced      Outcome = iota // the tunnel works again
+	NothingFound                 // no working connection
+	NothingFaster                // it works, but over the RTT limit like all others
+)
 
 // Health is the history of one tunnel. The zero value is a tunnel that has
 // not been checked yet. It is not safe for concurrent use.
@@ -63,11 +73,12 @@ type Health struct {
 	fails    int
 	lastHeal time.Time
 	backoff  time.Duration
+	slow     bool // the backoff is there only because nothing was faster
 }
 
 // Observe judges a measurement and adds it to the history.
 func (h *Health) Observe(m Measurement, l Limits) Verdict {
-	reasons := l.pathProblems(m)
+	reasons := l.problems(m)
 	if m.RTT <= l.RTT && h.baseline > 0 && m.RTT > h.baseline*l.RTTFactor && m.RTT > minSlowRTT {
 		reasons = append(reasons, fmt.Sprintf("RTT %.0f мс > %.1f× базового %.0f", m.RTT, l.RTTFactor, h.baseline))
 	}
@@ -96,6 +107,9 @@ func (h *Health) Observe(m Measurement, l Limits) Verdict {
 		return v
 	}
 	h.fails++
+	if h.slow && len(l.broken(m)) > 0 {
+		h.slow, h.backoff, v.Worse = false, 0, true
+	}
 	v.Degraded = h.fails == l.Fails
 	v.HealDue = h.fails >= l.Fails && m.At.Sub(h.lastHeal) >= l.Cooldown+h.backoff
 	return v
@@ -107,9 +121,10 @@ func (h *Health) Reset() { h.fails, h.baseline = 0, 0 }
 
 // Healed records the end of a healing. After a failed one the next has to
 // wait, longer each time.
-func (h *Health) Healed(ok bool, at time.Time) {
+func (h *Health) Healed(o Outcome, at time.Time) {
 	h.lastHeal = at
-	if ok {
+	h.slow = o == NothingFaster
+	if o == Replaced {
 		h.Reset()
 		h.backoff = 0
 		return
@@ -123,18 +138,24 @@ func (h *Health) History() (samples []Sample, baseline float64, fails int) {
 	return slices.Clone(h.samples), h.baseline, h.fails
 }
 
-// pathProblems lists what is wrong with the path itself. These rules are the
-// same for a periodic check and for a connection that has just been replaced.
-func (l Limits) pathProblems(m Measurement) []string {
-	if m.Err != nil {
-		return []string{"ping: " + m.Err.Error()}
-	}
-	var out []string
-	if m.Loss > l.Loss || m.Loss >= 1 {
-		out = append(out, fmt.Sprintf("потери %.0f%%", m.Loss*100))
-	}
-	if m.RTT > l.RTT {
+// problems lists what is wrong with the path itself.
+func (l Limits) problems(m Measurement) []string {
+	out := l.broken(m)
+	if len(out) == 0 && m.RTT > l.RTT {
 		out = append(out, fmt.Sprintf("RTT %.0f мс > %.0f", m.RTT, l.RTT))
 	}
 	return out
+}
+
+// broken lists why the path cannot be used at all; a slow one still can.
+func (l Limits) broken(m Measurement) []string {
+	switch {
+	case m.Err != nil:
+		return []string{"ping: " + m.Err.Error()}
+	case m.Loss >= 1:
+		return []string{"трафик не проходит"}
+	case m.Loss > l.Loss:
+		return []string{fmt.Sprintf("потери %.0f%%", m.Loss*100)}
+	}
+	return nil
 }

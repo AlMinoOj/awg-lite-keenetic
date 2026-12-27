@@ -90,6 +90,21 @@ func TestRecipeMaskMode(t *testing.T) {
 	}
 }
 
+func TestProfileI2ComesBack(t *testing.T) {
+	r := mustRecipe(t, "awg3.1", MaskAuto, nil)
+	i2 := r.Params["i2"]
+	for _, step := range []string{MaskWebRTC, MaskQUIC} {
+		r, _ = r.WithMaskMode(step, nil)
+	}
+	if i2 == "" || r.Params["i2"] != i2 {
+		t.Fatalf("awg3.1 lost its I2 after WebRTC and back: %q, was %q", r.Params["i2"], i2)
+	}
+	r30, _ := mustRecipe(t, "awg3.0", MaskWebRTC, nil).WithMaskMode(MaskQUIC, nil)
+	if _, has := r30.Params["i2"]; has {
+		t.Fatal("awg3.0 has no I2 of its own")
+	}
+}
+
 func TestCandidates(t *testing.T) {
 	eps := []string{"1.1.1.1:1", "1.1.1.1:2", "1.1.1.1:3"}
 	r := mustRecipe(t, "awg3.1", MaskAuto, nil)
@@ -118,11 +133,11 @@ func TestCandidates(t *testing.T) {
 }
 
 func TestParseOverrides(t *testing.T) {
-	ov, server, err := ParseOverrides(map[string]string{" Jc ": " 5 ", "keepalive": "25", "": "x", "S1": "10", "i2": ""})
+	ov, server, err := ParseOverrides(map[string]string{" Jc ": " 5 ", "keepalive": "25", "": "x", "S1": "10", "i2": "", "HeaderProtectionKey": PeerPublicKey})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !maps.Equal(ov, map[string]string{"jc": "5", "keepalive": "25", "s1": "10", "i2": ""}) || len(server) != 1 || server[0] != "S1" {
+	if !maps.Equal(ov, map[string]string{"jc": "5", "keepalive": "25", "s1": "10", "i2": ""}) || len(server) != 2 {
 		t.Fatalf("%v, server-side %v", ov, server)
 	}
 	for _, bad := range []map[string]string{{"nope": "1"}, {"jc": "many"}} {

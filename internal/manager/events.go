@@ -49,6 +49,14 @@ func (m *Manager) logf(tunnel, level, format string, a ...any) {
 	m.mu.Unlock()
 }
 
+// logTo returns a function that logs about one tunnel.
+func (m *Manager) logTo(tunnel string) func(string, ...any) {
+	return func(f string, a ...any) { m.logf(tunnel, "info", f, a...) }
+}
+
+// Note adds an event that is not about a tunnel.
+func (m *Manager) Note(level, msg string) { m.logf("", level, "%s", msg) }
+
 // Events returns recent events, newest last.
 func (m *Manager) Events() []Event {
 	m.mu.Lock()

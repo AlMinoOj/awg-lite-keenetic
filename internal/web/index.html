@@ -101,7 +101,7 @@ input,select,textarea{caret-color:var(--acc)}
 .pill.error{color:var(--bad);background:var(--bad-soft);border-color:color-mix(in srgb,var(--bad) 35%,transparent)}
 .pill.run{color:var(--fg2);background:var(--raised);border-color:var(--seam)}
 .pill.run .ic{width:12px;height:12px;animation:spin 1.2s linear infinite}
-.pill.down{color:var(--fg3);background:var(--raised);border-color:var(--seam)}
+.pill.down,.pill.starting{color:var(--fg3);background:var(--raised);border-color:var(--seam)}
 .switch{margin-left:auto;display:inline-flex;align-items:center;gap:10px;font-size:13px;color:var(--fg2);cursor:pointer;user-select:none}
 .switch input{appearance:none;flex:none;width:34px;height:20px;padding:0;border:0;box-shadow:none;border-radius:999px;background:var(--seam2);position:relative;cursor:pointer;margin:0;transition:background .15s}
 .switch input::after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .18s var(--ease)}
@@ -346,21 +346,21 @@ dialog.wide{width:min(860px,calc(100vw - 24px))}
   <h2>Мониторинг и сканер <button class="btn ghost icon" onclick="dSet.close()"><svg class="ic"><use href="#i-x"/></svg><span class="sr">Закрыть</span></button></h2>
   <div class="sect">Проверка туннелей</div>
   <div class="fg">
-    <label class="f">Интервал проверки, с<input id="sInterval" type="number" min="1"></label>
+    <label class="f">Интервал проверки, с<input id="sInterval" type="number"></label>
     <label class="f">Цель ping<input id="sTarget" class="mono"></label>
-    <label class="f">Пакетов на проверку<input id="sCount" type="number" min="1"></label>
-    <label class="f">Порог RTT, мс<input id="sRTT" type="number" min="1"></label>
-    <label class="f">RTT × от базового<input id="sFactor" type="number" step="0.1" min="1"></label>
-    <label class="f">Порог потерь, %<input id="sLoss" type="number" min="1" max="100"></label>
-    <label class="f">Рукопожатие старше, с<input id="sHS" type="number" min="1"></label>
-    <label class="f">Плохих проверок подряд<input id="sFail" type="number" min="1"></label>
-    <label class="f">Пауза между заменами, с<input id="sCool" type="number" min="0"></label>
+    <label class="f">Пакетов на проверку<input id="sCount" type="number"></label>
+    <label class="f">Порог RTT, мс<input id="sRTT" type="number"></label>
+    <label class="f">RTT × от базового<input id="sFactor" type="number" step="0.1"></label>
+    <label class="f">Порог потерь, %<input id="sLoss" type="number"></label>
+    <label class="f">Рукопожатие старше, с<input id="sHS" type="number"></label>
+    <label class="f">Плохих проверок подряд<input id="sFail" type="number"></label>
+    <label class="f">Пауза между заменами, с<input id="sCool" type="number"></label>
   </div>
   <div class="sect">Сканер WARP</div>
   <div class="fg">
-    <label class="f">Хостов на подсеть<input id="sPer" type="number" min="1"></label>
-    <label class="f">Параллельность<input id="sConc" type="number" min="1" max="16"></label>
-    <label class="f">Таймаут рукопожатия, мс<input id="sTO" type="number" min="100"></label>
+    <label class="f">Хостов на подсеть<input id="sPer" type="number"></label>
+    <label class="f">Параллельность<input id="sConc" type="number"></label>
+    <label class="f">Таймаут рукопожатия, мс<input id="sTO" type="number"></label>
   </div>
   <label class="check"><input type="checkbox" id="sExt"> Сканировать расширенный список портов (медленнее)</label>
   <label class="check"><input type="checkbox" id="sRereg"> Перерегистрировать аккаунт WARP, если ничего не помогло</label>
@@ -369,14 +369,14 @@ dialog.wide{width:min(860px,calc(100vw - 24px))}
   <div style="display:flex;gap:12px;align-items:center;margin-top:-6px"><span class="note" id="sMaskNote" style="flex:1"></span><button class="btn" style="height:28px" onclick="$('sMask').value=(S.mask_default||[]).join('\n');maskNote()">Встроенный список</button></div>
   <div class="sect">Логи</div>
   <div class="fg">
-    <label class="f">Размер лог-файла, КБ<input id="sLogKB" type="number" min="64" max="10240" oninput="logNote()"></label>
-    <label class="f">Файлов лога (текущий + архивные)<input id="sLogFiles" type="number" min="1" max="5" oninput="logNote()"></label>
-    <label class="f">Событий в панели<input id="sEvMax" type="number" min="50" max="2000"></label>
+    <label class="f">Размер лог-файла, КБ<input id="sLogKB" type="number" oninput="logNote()"></label>
+    <label class="f">Файлов лога (текущий + архивные)<input id="sLogFiles" type="number" oninput="logNote()"></label>
+    <label class="f">Событий в панели<input id="sEvMax" type="number"></label>
   </div>
   <p class="note" id="sLogNote" style="margin:-6px 0 0"></p>
   <div class="sect">Сеть и API</div>
   <div class="fg">
-    <label class="f">fwmark сокетов (0 — нет)<input id="sMark" type="number" min="0"></label>
+    <label class="f">fwmark сокетов (0 — нет)<input id="sMark" type="number"></label>
     <label class="f">Адрес веб-интерфейса<input id="sListen" class="mono"></label>
     <label class="f">Прокси для API WARP<input id="sProxy" class="mono" placeholder="socks5://127.0.0.1:1080"></label>
     <label class="f">Интерфейс для API WARP<input id="sAIf" class="mono" placeholder="напрямую"></label>
@@ -391,10 +391,10 @@ dialog.wide{width:min(860px,calc(100vw - 24px))}
 
 <script>
 const $=id=>document.getElementById(id);
-let S={tunnels:[],events:[],jobs:[],profiles:[],params:[],signatures:{},settings:{}};
+let S={tunnels:[],events:[],jobs:[],profiles:[],params:[],signatures:{},settings:{},limits:{},masks:[]};
 let sel=localStorage.getItem('awg.sel')||null, tab='overview', bottomTab='events', editFor=null, editBase=null, loaded=false;
-const statusRu={up:'работает',degraded:'деградация',healing:'лечение',down:'выключен',error:'ошибка'};
-const order={error:0,healing:1,degraded:2,up:3,down:4};
+const statusRu={up:'работает',degraded:'деградация',healing:'лечение',down:'выключен',error:'ошибка',starting:'запускается'};
+const order={error:0,healing:1,degraded:2,starting:3,up:4,down:5};
 
 /* theme */
 function applyTheme(t){document.documentElement.dataset.theme=t;$('themeBtn').querySelector('use').setAttribute('href',t==='light'?'#i-moon':'#i-sun')}
@@ -412,7 +412,8 @@ async function api(method,url,body){
   return d;
 }
 // an imported WARP config keeps its own profile and I1
-const imported=t=>t.kind==='warp'&&t.warp&&t.warp.profile==='imported';
+const imported=t=>!!(t.warp&&t.warp.imported);
+const maskBy=kind=>(S.masks||[]).find(m=>m.kind===kind)||{name:kind,desc:''};
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function isZero(t){return !t||t.startsWith('0001')}
 function ago(t){if(isZero(t))return'никогда';const s=(Date.now()-new Date(t))/1000;if(s<60)return Math.max(0,Math.round(s))+' с';if(s<3600)return Math.round(s/60)+' мин';if(s<86400)return Math.round(s/3600)+' ч';return Math.round(s/86400)+' дн'}
@@ -424,7 +425,7 @@ function setMsg(el,text,cls){el.className='msg '+(cls||'');el.textContent=text||
 function ic(n,cls){return `<svg class="ic ${cls||''}" aria-hidden="true"><use href="#i-${n}"/></svg>`}
 function last(t){return (t.samples||[]).slice(-1)[0]}
 function peer(t){return (t.peers||[])[0]||{}}
-function endpoint(t){const p=peer(t);return p.endpoint||(t.warp&&t.warp.endpoint)||(t.config&&t.config.peers&&t.config.peers[0]&&t.config.peers[0].endpoint)||'—'}
+function endpoint(t){const p=peer(t);return p.endpoint||t.endpoint||'—'}
 function cur(){return S.tunnels.find(t=>t.id===sel)}
 /* replace markup only when it changed, keeping keyboard focus on the same control */
 function setHTML(el,html){
@@ -441,7 +442,7 @@ function renderTop(){
   $('ver').textContent=S.version?'v'+S.version:'';
   const c={};S.tunnels.forEach(t=>c[t.status]=(c[t.status]||0)+1);
   const one=n=>PR.select(n)==='one';
-  const parts=[['up',n=>one(n)?'работает':'работают','var(--ok)'],['degraded',()=>'с деградацией','var(--warn-fill)'],['healing',n=>one(n)?'лечится':'лечатся','var(--warn-fill)'],['error',()=>'с ошибкой','var(--bad)'],['down',n=>one(n)?'выключен':'выключены','var(--off)']]
+  const parts=[['up',n=>one(n)?'работает':'работают','var(--ok)'],['degraded',()=>'с деградацией','var(--warn-fill)'],['healing',n=>one(n)?'лечится':'лечатся','var(--warn-fill)'],['error',()=>'с ошибкой','var(--bad)'],['starting',n=>one(n)?'запускается':'запускаются','var(--off)'],['down',n=>one(n)?'выключен':'выключены','var(--off)']]
     .filter(([k])=>c[k]).map(([k,l,col])=>`<span><i class="dot" style="background:${col};width:8px;height:8px"></i><b class="num">${c[k]}</b> ${l(c[k])}</span>`);
   const worst=['error','healing','degraded','up'].find(k=>c[k])||'down';
   if(worst!==lastWorst){lastWorst=worst;
@@ -493,7 +494,7 @@ function renderDetail(){
 function headHTML(t){
   const chips=[t.iface,t.kind==='warp'?'WARP':'импорт','AWG '+(t.version||'?')];
   if(t.warp)chips.push(t.warp.profile);
-  if(t.warp&&t.warp.mask_mode)chips.push(maskModes[t.warp.mask_mode]||t.warp.mask_mode);
+  if(t.warp&&t.warp.mask_mode)chips.push(maskBy(t.warp.mask_mode).name);
   if(t.ndm)chips.push('Keenetic: '+t.ndm);
   return `<div id="dhead"><div class="dhead">
     <h1>${esc(t.name)}</h1>
@@ -518,16 +519,16 @@ function overviewHTML(t){
   const rttCls=s&&s.bad&&rtt&&S.settings&&rtt>S.settings.rtt_max_ms?'warn':'';
   const lossCls=loss>=100?'bad':loss>0?'warn':'';
   const hsAge=isZero(p.last_handshake)?null:(Date.now()-new Date(p.last_handshake))/1000;
-  const hsCls=hsAge==null&&!down?'bad':hsAge>(S.settings.handshake_max_sec||180)?'warn':'';
+  const hsCls=hsAge==null&&!down?'bad':hsAge>(S.settings.handshake_max_sec)?'warn':'';
   return banners+`
   <div class="strip">
-    <div class="cell"><div class="k">Эндпоинт</div><div class="v s mono" title="${esc(endpoint(t))}">${esc(endpoint(t))}</div><div class="n" title="${t.mask==='WebRTC'?'I1 — проверка связи звонка WebRTC (ICE STUN)':t.mask?'I1 — настоящий QUIC Initial с SNI '+esc(t.mask):''}">${t.warp&&t.warp.profile!=='imported'?'профиль '+esc(t.warp.profile):'из конфига'}${t.mask?' · маска '+esc(t.mask):''}</div></div>
+    <div class="cell"><div class="k">Эндпоинт</div><div class="v s mono" title="${esc(endpoint(t))}">${esc(endpoint(t))}</div><div class="n" title="${t.mask?'I1 — '+esc(maskBy(t.mask_kind).name+', '+maskBy(t.mask_kind).desc):''}">${t.warp&&!imported(t)?'профиль '+esc(t.warp.profile):'из конфига'}${t.mask?' · маска '+esc(t.mask):''}</div></div>
     <div class="cell"><div class="k">RTT</div><div class="v ${rttCls}">${down||rtt==null?'—':rtt+' <small>мс</small>'}</div><div class="n">${t.baseline?'база '+Math.round(t.baseline)+' мс':'база ещё не набрана'}</div></div>
     <div class="cell"><div class="k">Потери</div><div class="v ${lossCls}">${down||loss==null?'—':loss+'<small>%</small>'}</div><div class="n">${s?'проверка '+ago(s.t)+' назад':'проверок не было'}</div></div>
     <div class="cell"><div class="k">Рукопожатие</div><div class="v ${hsCls}">${down?'—':hsAge==null?'нет':ago(p.last_handshake)}</div><div class="n">${hsAge==null?'':'назад'}</div></div>
   </div>
   <div class="chart">
-    <div class="hd"><b>RTT, мс</b><span>${(t.samples||[]).length?'последние '+dur((t.samples.length)*(S.settings.interval_sec||10)):''}</span>
+    <div class="hd"><b>RTT, мс</b><span>${(t.samples||[]).length?'последние '+dur((t.samples.length)*(S.settings.interval_sec)):''}</span>
       <span class="lg"><span><i style="background:var(--acc)"></i>RTT</span><span><i style="background:var(--warn-soft);border:1px solid var(--warn-fill)"></i>плохая проверка</span></span></div>
     <div class="plot" id="plot"></div>
   </div>
@@ -578,8 +579,7 @@ function drawChart(t){
 addEventListener('resize',()=>{const t=cur();if(t&&tab==='overview')drawChart(t)});
 
 /* tunnel settings tab */
-const maskModes={'':'авто',quic:'QUIC',webrtc:'WebRTC'};
-function maskOpts(sel_,cur_){sel_.innerHTML=[['','Авто — пробовать QUIC и WebRTC'],['quic','QUIC — настоящий сайт (SNI)'],['webrtc','WebRTC — проверка связи звонка (STUN)']].map(([v,l])=>`<option value="${v}" ${v===cur_?'selected':''}>${l}</option>`).join('')}
+function maskOpts(sel_,cur_){sel_.innerHTML=[['','Авто — пробовать все: '+S.masks.map(m=>m.name).join(', ')],...S.masks.map(m=>[m.kind,m.name+' — '+m.desc])].map(([v,l])=>`<option value="${esc(v)}" ${v===cur_?'selected':''}>${esc(l)}</option>`).join('')}
 function profOpts(sel_,cur_,auto){sel_.innerHTML=(auto?'<option value="auto">авто (подобрать)</option>':'')+S.profiles.map(p=>`<option value="${esc(p.name)}" ${p.name===cur_?'selected':''}>${esc(p.name)} — ${esc(p.desc)}</option>`).join('')}
 function ovRow(k,v){
   const opts=S.params.map(p=>`<option value="${p.uapi}" ${p.uapi===k?'selected':''}>${p.conf} (${p.version}${p.server_side?', серверный':''})</option>`).join('')+`<option value="keepalive" ${k==='keepalive'?'selected':''}>PersistentKeepalive</option>`;
@@ -606,7 +606,7 @@ function renderEdit(t){
       <label class="f">Эндпоинт<input id="eEndpoint" class="mono"></label>
     </div>
     <label class="f">Маска I1 для проверки и самолечения<select id="eMask"></select></label>
-    <p class="note" style="margin:-6px 0 0">«Авто» — при поиске замены сначала пробуется текущая маска, а если рабочих эндпоинтов нет — вторая (QUIC ↔ WebRTC); найденная запоминается и в следующий раз пробуется первой. «QUIC» и «WebRTC» сразу ставят такую маску и ищут замену только с ней (новый сайт или новый звонок на каждый эндпоинт).</p>`}
+    <p class="note" style="margin:-6px 0 0">«Авто» — при поиске замены сначала пробуется текущая маска, а если рабочих эндпоинтов нет — остальные; найденная запоминается и в следующий раз пробуется первой. Конкретная маска ставится сразу, и замена ищется только с ней (новый сайт или новый звонок на каждый эндпоинт).</p>`}
     <div class="f" style="display:grid;gap:8px;font-size:12.5px;color:var(--fg2)">Смешивание параметров поверх профиля (пустое значение убирает параметр)<div id="eOv" style="display:grid;gap:8px"></div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center"><button class="btn" onclick="addOv()">${ic('plus')}Параметр</button>${imported(t)?'':`<span class="note">Шаблоны I1:</span><span id="eSig" style="display:flex;flex-wrap:wrap;gap:6px"></span>`}</div></div>
     <div><div class="sect" style="margin-bottom:6px">Действующие параметры</div><div class="eff" id="eEff"></div></div>`:`
@@ -615,14 +615,14 @@ function renderEdit(t){
     <div class="foot"><button class="btn ghost" onclick="setTab('overview')">Отмена</button><button class="btn pri" onclick="doEdit()">Сохранить и применить</button></div>
   </div>`;
   $('eName').value=t.name;$('eMTU').value=t.mtu||0;$('eMon').checked=t.monitor;$('eHeal').checked=t.auto_heal;
-  if($('eDNS')){$('eDNS').value=(t.dns||[]).join(', ');$('eDNS').placeholder=(t.kind==='warp'?'1.1.1.1, 1.0.0.1':(t.dns_eff||[]).join(', ')||'нет')}
+  if($('eDNS')){$('eDNS').value=(t.dns||[]).join(', ');$('eDNS').placeholder=(t.dns_default||[]).join(', ')||'нет'}
   if(t.warp){
     if($('eProfile')){
       profOpts($('eProfile'),t.warp.profile,false);
       if(!S.profiles.some(p=>p.name===t.warp.profile))$('eProfile').insertAdjacentHTML('afterbegin',`<option value="${esc(t.warp.profile)}" selected>${esc(t.warp.profile)} — устаревший</option>`);
       maskOpts($('eMask'),t.warp.mask_mode||'');
     }
-    $('eEndpoint').value=t.warp.endpoint||'';
+    $('eEndpoint').value=t.endpoint||'';
     Object.entries(t.warp.overrides||{}).forEach(([k,v])=>addOv(k,v));
     $('eEff').textContent=Object.entries(t.effective||{}).map(([k,v])=>k+' = '+(v.length>48?v.slice(0,48)+'…':v)).join('   ')||'нет (чистый WireGuard)';
     if($('eSig'))$('eSig').innerHTML=Object.entries(S.signatures).map(([n,v])=>`<button class="btn" style="height:28px" data-v="${esc(v)}" onclick="addOv('i1',this.dataset.v)">${esc(n)}</button>`).join('');
@@ -673,33 +673,32 @@ function renderBottom(){
   }
   const atBottom=B.scrollTop+B.clientHeight>=B.scrollHeight-6;
   const ev=S.events||[];
-  const strip=jobs.filter(j=>j.status==='running').map(j=>{const m=/(\d+)\/(\d+)/.exec(j.progress||'');const pct=m?Math.round(+m[1]/+m[2]*100):null;
-    return `<div class="jstrip"><b>${j.kind==='warp'?'Создание WARP':esc(j.kind)}</b><span class="pill run">${ic('spin')}выполняется</span><span class="st">${esc(j.stage)} ${esc(j.progress)}</span>${pct!=null?`<span class="bar"><i style="width:${pct}%"></i></span>`:''}<button class="btn" data-k="more-${j.id}" onclick="setBottom('jobs')">Результаты</button><button class="btn" data-k="cancel-${j.id}" onclick="cancelJob('${j.id}')">Отменить</button></div>`}).join('');
+  const strip=jobs.filter(j=>j.status==='running').map(j=>{const pct=percent(j.progress);
+    return `<div class="jstrip"><b>${j.kind==='warp'?'Создание WARP':esc(j.kind)}</b><span class="pill run">${ic('spin')}выполняется</span><span class="st">${esc(j.stage)} ${progress(j.progress)}</span>${pct!=null?`<span class="bar"><i style="width:${pct}%"></i></span>`:''}<button class="btn" data-k="more-${j.id}" onclick="setBottom('jobs')">Результаты</button><button class="btn" data-k="cancel-${j.id}" onclick="cancelJob('${j.id}')">Отменить</button></div>`}).join('');
   setHTML(B,`${strip}<div class="log" role="log">${ev.length?ev.map(e=>`<div class="ev ${esc(e.level)}"><time>${esc(hhmm(e.time))}</time><span class="tn">${esc(e.tunnel||'awg-lite')}</span><span class="m">${esc(e.msg)}</span></div>`).join(''):'<div class="none">Событий пока нет.</div>'}</div>`);
   if(atBottom||!loaded)B.scrollTop=B.scrollHeight;
 }
+const percent=p=>p&&p.total?Math.round(p.done/p.total*100):null;
+const progress=p=>p&&p.total?`${p.done}/${p.total}, рабочих ${p.good}`:'';
 function jobHTML(j){
   const st=j.status==='running'?'выполняется':j.status==='done'?'готово':'ошибка';
-  const m=/(\d+)\/(\d+)/.exec(j.progress||'');const pct=m?Math.round(+m[1]/+m[2]*100):null;
+  const pct=percent(j.progress);
   const res=(j.results||[]).slice(0,8);
   return `<div class="job"><div class="row"><b>${j.kind==='warp'?'Создание WARP':esc(j.kind)}</b>
     <span class="pill ${j.status==='running'?'run':j.status==='done'?'up':'error'}">${j.status==='running'?ic('spin'):'<i></i>'}${st}</span>
-    <span class="st">${esc(j.stage)} ${esc(j.progress)}</span>
+    <span class="st">${esc(j.stage)} ${progress(j.progress)}</span>
     ${j.status==='running'?`<button class="btn" data-k="cancel-${j.id}" onclick="cancelJob('${j.id}')">Отменить</button>`:''}</div>
     ${j.status==='running'&&pct!=null?`<div class="bar"><i style="width:${pct}%"></i></div>`:''}
     ${j.error?`<div class="banner bad">${ic('alert')}<div>${esc(j.error)}</div></div>`:''}
-    ${res.length?`<table><thead><tr><th>Эндпоинт</th><th>Профиль</th><th>Маска</th><th>Рукопож.</th><th>RTT</th><th>Потери</th><th>Итог</th></tr></thead><tbody>${res.map(r=>`<tr><td class="mono">${esc(r.endpoint)}</td><td>${esc(r.profile)}</td><td>${r.mask?esc(r.mask):'—'}</td><td>${r.handshake_ms?Math.round(r.handshake_ms)+' мс':'—'}</td><td>${r.rtt_ms?Math.round(r.rtt_ms)+' мс':'—'}</td><td>${r.ok||r.rtt_ms?Math.round(r.loss*100)+'%':'—'}</td><td class="${r.ok?'ok':'no'}">${r.ok?'рабочий':esc(r.err||'')}</td></tr>`).join('')}</tbody></table>`:''}
+    ${res.length?`<table><thead><tr><th>Эндпоинт</th><th>Профиль</th><th>Маска</th><th>Рукопож.</th><th>RTT</th><th>Потери</th><th>Итог</th></tr></thead><tbody>${res.map(r=>`<tr><td class="mono">${esc(r.endpoint)}</td><td>${esc(r.profile)}</td><td>${r.mask?esc(r.mask):'—'}</td><td>${r.handshake_ms?Math.round(r.handshake_ms)+' мс':'—'}</td><td>${r.rtt_ms?Math.round(r.rtt_ms)+' мс':'—'}</td><td>${r.ok||r.rtt_ms?Math.round(r.loss*100)+'%':'—'}</td><td class="${r.ok?'ok':'no'}">${r.ok?(r.slow?'рабочий, медленный':'рабочий'):esc(r.err||'')}</td></tr>`).join('')}</tbody></table>`:''}
   </div>`;
 }
 
 /* refresh loop */
-let lastJobs=0;
 async function refresh(){
   try{
     S=await api('GET','/api/state');
     if(!sel||!cur()){const first=[...S.tunnels].sort((a,b)=>(order[a.status]??9)-(order[b.status]??9))[0];sel=first?first.id:null}
-    const running=(S.jobs||[]).filter(j=>j.status==='running').length;
-    lastJobs=running;
     $('conn').hidden=true;$('app').classList.remove('stale');
     renderTop();renderList();renderDetail();renderBottom();loaded=true;
   }catch(e){$('app').classList.add('stale');const c=$('conn');c.hidden=false;setHTML(c,`${ic('alert')}<div>Нет связи с awg-lite: ${e instanceof TypeError?'роутер не отвечает':esc(e.message)}. Данные на экране устарели, повтор каждые 3 с.</div>`)}
@@ -738,7 +737,7 @@ async function doImport(){
   }catch(e){setMsg($('imMsg'),e.message+((e.warnings||[]).length?'\n'+e.warnings.join('\n'):''),'e')}
   $('imBtn').disabled=false;refresh();
 }
-function openWarp(){$('wName').value='';profOpts($('wProfile'),'awg3.1',true);maskOpts($('wMask'),'');setMsg($('wMsg'));$('wBtn').disabled=false;dWarp.showModal()}
+function openWarp(){$('wName').value='';profOpts($('wProfile'),S.default_profile,true);maskOpts($('wMask'),'');setMsg($('wMsg'));$('wBtn').disabled=false;dWarp.showModal()}
 async function doWarp(){
   $('wBtn').disabled=true;
   try{await api('POST','/api/warp',{name:$('wName').value,profile:$('wProfile').value,mask_mode:$('wMask').value});
@@ -746,20 +745,23 @@ async function doWarp(){
   }catch(e){setMsg($('wMsg'),e.message,'e');$('wBtn').disabled=false}
   refresh();
 }
-const setMap={sInterval:'interval_sec',sRTT:'rtt_max_ms',sFactor:'rtt_factor',sLoss:'loss_max_pct',sHS:'handshake_max_sec',sFail:'fail_count',sCool:'cooldown_sec',sTarget:'probe_target',sCount:'probe_count',sPer:'scan_per_pool',sConc:'scan_concurrency',sTO:'scan_timeout_ms',sMark:'fwmark',sListen:'listen',sProxy:'api_proxy',sAIf:'api_iface'};
+const setMap={sInterval:'interval_sec',sRTT:'rtt_max_ms',sFactor:'rtt_factor',sLoss:'loss_max_pct',sHS:'handshake_max_sec',sFail:'fail_count',sCool:'cooldown_sec',sTarget:'probe_target',sCount:'probe_count',sPer:'scan_per_pool',sConc:'scan_concurrency',sTO:'scan_timeout_ms',sMark:'fwmark',sLogKB:'log_max_kb',sLogFiles:'log_files',sEvMax:'events_max',sListen:'listen',sProxy:'api_proxy',sAIf:'api_iface'};
 function openSettings(){fillSettings();setMsg($('sMsg'));dSet.showModal()}
 function fillSettings(){
-  const s=S.settings;for(const[i,k]of Object.entries(setMap))$(i).value=s[k]??'';
+  const s=S.settings;
+  for(const[i,k]of Object.entries(setMap)){const el=$(i),l=S.limits[k];el.value=s[k]??'';if(l){el.min=l.min;el.max=l.max;el.placeholder=l.default}}
   $('sExt').checked=s.scan_extended_ports;$('sRereg').checked=s.reregister;$('sNoFrag').checked=s.api_no_fragment;
   const K=S.keenetic||{};$('sKn').checked=!s.keenetic_off;$('sKn').disabled=!K.available;
   $('sKnNote').textContent=K.available?'Туннель получает интерфейс OpkgTunN с именем, адресом и DNS: его видят веб-интерфейс Keenetic, политики маршрутизации и firc (имя туннеля вместо awgN, DNS групп через туннель). Применяется после перезапуска сервиса.':'RCI Keenetic недоступен: регистрация работает только на роутере Keenetic.';
   $('sProf').innerHTML=S.profiles.map(p=>`<label class="check"><input type="checkbox" value="${esc(p.name)}" ${(s.rotate_profiles||[]).includes(p.name)?'checked':''}> <span class="mono" style="font-size:12.5px">${esc(p.name)}</span></label>`).join('');
   $('sMask').value=((s.mask_domains&&s.mask_domains.length)?s.mask_domains:(S.mask_default||[])).join('\n');maskNote();
-  $('sLogKB').value=s.log_max_kb||512;$('sLogFiles').value=s.log_files||2;$('sEvMax').value=s.events_max||300;logNote();
+  logNote();
 }
 function kb(n){return n>=1024?(n/1024).toLocaleString('ru',{maximumFractionDigits:1})+' МБ':Math.round(n)+' КБ'}
+// what the router will make of a number typed into a settings field
+function within(key,v){const l=S.limits[key];return Math.min(l.max,Math.max(l.min,+v||l.default))}
 function logNote(){
-  const k=Math.min(10240,Math.max(64,+$('sLogKB').value||512)),f=Math.min(5,Math.max(1,+$('sLogFiles').value||2)),L=S.log||{};
+  const k=within('log_max_kb',$('sLogKB').value),f=within('log_files',$('sLogFiles').value),L=S.log||{};
   $('sLogNote').textContent=(L.path?`Лог: ${L.path}, сейчас ${kb((L.bytes||0)/1024)}. `:'Лог пишется в stdout (файл не задан). ')+`Когда файл дорастает до ${kb(k)}, он уходит в архив (.1, .2…), а самый старый удаляется: на флеше не больше ${kb(k*f)}. События панели хранятся в памяти, старые вытесняются.`}
 function maskNote(){const n=$('sMask').value.split('\n').filter(x=>x.trim()).length;
   $('sMaskNote').textContent=`${n} ${PR.select(n)==='one'?'домен':PR.select(n)==='few'?'домена':'доменов'}. Профили awg3.0 и 3.1 (и режим маски «QUIC») кладут в I1 настоящий QUIC Initial с SNI одного из них; сканер пробует разные домены и запоминает рабочий. Пустое поле — встроенный список.`}
@@ -772,7 +774,6 @@ async function doSettings(){
   if(!$('sKn').disabled)s.keenetic_off=!$('sKn').checked;
   s.rotate_profiles=[...$('sProf').querySelectorAll('input:checked')].map(i=>i.value);
   s.mask_domains=$('sMask').value.split('\n').map(x=>x.trim()).filter(Boolean);
-  s.log_max_kb=num($('sLogKB'));s.log_files=num($('sLogFiles'));s.events_max=num($('sEvMax'));
   try{const r=await api('PUT','/api/settings',s);
     await refresh();
     if(r.warnings&&r.warnings.length){fillSettings();setMsg($('sMsg'),'Сохранено.\n'+r.warnings.join('\n'),'w')}else dSet.close();

@@ -85,13 +85,6 @@ func (s *Store) Update(fn func(st *State) error) error {
 	return nil
 }
 
-// View runs fn under lock (read only).
-func (s *Store) View(fn func(st *State)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	fn(&s.st)
-}
-
 // Settings returns a copy of the settings.
 func (s *Store) Settings() Settings {
 	s.mu.Lock()

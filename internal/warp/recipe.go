@@ -29,8 +29,7 @@ type Recipe struct {
 	// The pseudo-key "keepalive" overrides PersistentKeepalive.
 	Overrides map[string]string `json:"overrides,omitempty"`
 	Keepalive string            `json:"keepalive"`
-	// MaskMode limits searches to one I1 disguise: MaskQUIC or MaskWebRTC;
-	// MaskAuto tries both.
+	// MaskMode limits searches to one mask, by its kind; MaskAuto tries all.
 	MaskMode string `json:"mask_mode,omitempty"`
 }
 
@@ -74,39 +73,46 @@ func (r Recipe) pinned() bool {
 
 // settle makes the generated disguise match a chosen mask mode.
 func (r Recipe) settle(d Domains) Recipe {
-	if r.MaskMode != MaskAuto && !r.pinned() && MaskKind(r.Params["i1"]) != r.MaskMode {
-		r.Params = applyMask(r.Params, r.MaskMode, d)
+	if m, ok := maskByKind(r.MaskMode); ok && !r.pinned() && MaskKind(r.Params["i1"]) != m.Kind {
+		return r.disguise(m, d)
 	}
 	return r
 }
 
+// disguise puts on a fresh mask.
+func (r Recipe) disguise(m Mask, d Domains) Recipe {
+	var own map[string]string
+	if p, ok := GetProfile(r.Profile); ok {
+		own = p.Params(d)
+	}
+	r.Params = m.wear(r.Params, own, d)
+	return r
+}
+
 // fresh regenerates the disguise in the same style: a QUIC mask for another
-// random site, or a new WebRTC call.
+// random site, a WebRTC one for a new call.
 func (r Recipe) fresh(d Domains) Recipe {
-	if kind := MaskKind(r.Params["i1"]); kind != "" && !r.pinned() {
-		r.Params = applyMask(r.Params, kind, d)
+	if m, _, ok := maskOf(r.Params["i1"]); ok && !r.pinned() {
+		return r.disguise(m, d)
 	}
 	return r
 }
 
 // variants returns the recipes a search tries in turn: in the auto mask mode
-// the current disguise and then the other one (QUIC ↔ WebRTC), else just one.
+// the current disguise and then the others, else just one.
 func (r Recipe) variants(d Domains) []Recipe {
 	r = r.settle(d)
 	out := []Recipe{r}
-	if r.MaskMode != MaskAuto || r.pinned() {
+	now, _, masked := maskOf(r.Params["i1"])
+	if r.MaskMode != MaskAuto || r.pinned() || !masked {
 		return out
 	}
-	other := r
-	switch MaskKind(r.Params["i1"]) {
-	case MaskQUIC:
-		other.Params = applyMask(r.Params, MaskWebRTC, d)
-	case MaskWebRTC:
-		other.Params = applyMask(r.Params, MaskQUIC, d)
-	default:
-		return out
+	for _, m := range masks {
+		if m.Kind != now.Kind {
+			out = append(out, r.disguise(m, d))
+		}
 	}
-	return append(out, other)
+	return out
 }
 
 // Candidates pairs endpoints with the recipe. The first one gets it as is,
@@ -158,7 +164,8 @@ func (r Recipe) Config(id Identity, endpoint string, mtu int) *awgconf.Config {
 }
 
 // ParseOverrides checks params typed by the user (names as in a .conf file or
-// UAPI keys). server lists those WARP cannot use; they are kept but ignored.
+// UAPI keys). server lists those WARP cannot use; they are kept, except for
+// secrets, but ignored.
 func ParseOverrides(in map[string]string) (ov map[string]string, server []string, err error) {
 	ov = map[string]string{}
 	for k, v := range in {
@@ -181,6 +188,9 @@ func ParseOverrides(in map[string]string) (ov map[string]string, server []string
 		}
 		if prm.ServerSide {
 			server = append(server, prm.Conf)
+		}
+		if prm.Kind == "key" {
+			continue // a secret nobody would use
 		}
 		ov[prm.UAPI] = v
 	}

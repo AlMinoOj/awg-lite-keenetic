@@ -5,65 +5,31 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
-	"awg-lite/internal/warp"
+	"awg-lite/internal/manager"
+	"awg-lite/internal/store"
 )
 
-// runScan is a CLI diagnostic: register a throwaway WARP account and report
-// which endpoint/profile combinations work from this network.
-func runScan(profile string, per int) int {
+// runScan answers "does WARP work from this router at all": it makes the same
+// search as the WARP button, with the settings of dir, and prints how it goes.
+// It registers a temporary account and does not touch the tunnels.
+func runScan(dir, profile string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	fmt.Println("регистрация временного аккаунта WARP…")
-	acc, err := warp.RegisterAuto(ctx, warp.APIOptions{Fragment: true, Proxy: os.Getenv("AWG_API_PROXY"), Iface: os.Getenv("AWG_API_IFACE")}, func(f string, a ...any) { fmt.Printf(f+"\n", a...) })
+	st, err := store.Open(filepath.Join(dir, "state.json"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "настройки:", err)
+		return 1
+	}
+	began := time.Now()
+	f, err := manager.Diagnose(ctx, st.Settings(), profile, func(s string) { fmt.Println(s) })
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ошибка:", err)
 		return 1
 	}
-	fmt.Printf("аккаунт %s, адрес %s\n", acc.ID, acc.AddrV4)
-	names := warp.ProfileNames()
-	if profile != "" {
-		names = []string{profile}
-	}
-	okAny := false
-	for _, pn := range names {
-		p, ok := warp.GetProfile(pn)
-		if !ok {
-			fmt.Fprintln(os.Stderr, "неизвестный профиль", pn)
-			return 2
-		}
-		r, _ := warp.NewRecipe(pn, warp.MaskAuto, nil, nil)
-		cands := r.Candidates(warp.RandomEndpoints(per, warp.PrimaryPorts), nil)
-		start := time.Now()
-		res := warp.Scan(ctx, acc.Identity(), cands, warp.ScanOptions{Concurrency: 6, Want: 5})
-		good := 0
-		for _, r := range res {
-			if r.OK {
-				good++
-			}
-		}
-		fmt.Printf("\n== %s (%s): рабочих %d из %d проверенных, %.0f с\n", pn, p.Desc, good, len(res), time.Since(start).Seconds())
-		for i, r := range res {
-			if i >= 5 {
-				break
-			}
-			status := "OK"
-			if !r.OK {
-				status = r.Err
-			}
-			fmt.Printf("  %-22s рукопож. %5.0f мс  RTT %5.0f мс  потери %3.0f%%  %s\n", r.Endpoint, r.Handshake, r.RTT, r.Loss*100, status)
-		}
-		if good > 0 {
-			okAny = true
-		}
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	if !okAny {
-		return 1
-	}
+	fmt.Printf("\nработает: %s, найдено за %.0f с\n", f, time.Since(began).Seconds())
 	return 0
 }
