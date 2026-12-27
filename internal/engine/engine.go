@@ -276,6 +276,9 @@ func ResolveEndpoint(ctx context.Context, ep string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return "", fmt.Errorf("неверный порт %q", port)
+	}
 	ips, err := LookupIPv4(ctx, host)
 	if err != nil {
 		return "", err

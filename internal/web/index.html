@@ -392,7 +392,7 @@ dialog.wide{width:min(860px,calc(100vw - 24px))}
 <script>
 const $=id=>document.getElementById(id);
 let S={tunnels:[],events:[],jobs:[],profiles:[],params:[],signatures:{},settings:{}};
-let sel=localStorage.getItem('awg.sel')||null, tab='overview', bottomTab='events', editFor=null, loaded=false;
+let sel=localStorage.getItem('awg.sel')||null, tab='overview', bottomTab='events', editFor=null, editBase=null, loaded=false;
 const statusRu={up:'работает',degraded:'деградация',healing:'лечение',down:'выключен',error:'ошибка'};
 const order={error:0,healing:1,degraded:2,up:3,down:4};
 
@@ -533,7 +533,7 @@ function overviewHTML(t){
   </div>
   <div class="actions">
     ${imported(t)?'':`<button class="btn" data-k="heal" onclick="heal('${t.id}',this)" ${down||t.status==='error'&&!t.enabled?'disabled':''}>${ic('heal')}${t.kind==='warp'?'Заменить подключение':'Переподключить'}</button>`}
-    <button class="btn" data-k="restart" onclick="restart('${t.id}',this)">${ic('restart')}Перезапуск</button>
+    <button class="btn" data-k="restart" onclick="restart('${t.id}',this)" ${t.enabled?'':'disabled title="Сначала включите туннель"'}>${ic('restart')}Перезапуск</button>
     <button class="btn" data-k="conf" onclick="exportConf('${t.id}','${esc(t.iface)}')">${ic('file')}Скачать конфиг</button>
     <span class="sp"></span>
     <button class="btn dan" data-k="del" onclick="del('${t.id}')">${ic('trash')}Удалить</button>
@@ -627,19 +627,31 @@ function renderEdit(t){
     $('eEff').textContent=Object.entries(t.effective||{}).map(([k,v])=>k+' = '+(v.length>48?v.slice(0,48)+'…':v)).join('   ')||'нет (чистый WireGuard)';
     if($('eSig'))$('eSig').innerHTML=Object.entries(S.signatures).map(([n,v])=>`<button class="btn" style="height:28px" data-v="${esc(v)}" onclick="addOv('i1',this.dataset.v)">${esc(n)}</button>`).join('');
   }
+  editBase=editValues();
+}
+function editValues(){
+  const v={name:$('eName').value,mtu:+$('eMTU').value||0,monitor:$('eMon').checked,auto_heal:$('eHeal').checked};
+  if($('eDNS'))v.dns=$('eDNS').value;
+  if($('eProfile'))v.profile=$('eProfile').value;
+  if($('eEndpoint'))v.endpoint=$('eEndpoint').value.trim();
+  if($('eMask'))v.mask_mode=$('eMask').value;
+  if($('eOv')){v.overrides={};[...$('eOv').children].forEach(r=>{v.overrides[r.querySelector('select').value]=r.querySelector('input').value})}
+  if($('eConf')&&$('eConf').value.trim())v.config=$('eConf').value;
+  return v;
+}
+// Only what the user changed since the form was opened: self-healing may have
+// replaced the endpoint, profile or mask meanwhile, and a save must not undo it.
+function editPatch(base,now){
+  const p={};
+  for(const k in now)if(JSON.stringify(now[k])!==JSON.stringify(base[k]))p[k]=now[k];
+  return p;
 }
 async function doEdit(){
   const t=cur();if(!t)return;
-  const p={name:$('eName').value,mtu:+$('eMTU').value||0,monitor:$('eMon').checked,auto_heal:$('eHeal').checked};
-  if($('eDNS'))p.dns=$('eDNS').value;
-  if(t.kind==='warp'){
-    if($('eProfile')&&$('eProfile').value!==t.warp.profile)p.profile=$('eProfile').value;
-    if($('eEndpoint').value.trim()!==t.warp.endpoint)p.endpoint=$('eEndpoint').value.trim();
-    if($('eMask')&&$('eMask').value!==(t.warp.mask_mode||''))p.mask_mode=$('eMask').value;
-    const ov={};[...$('eOv').children].forEach(r=>{ov[r.querySelector('select').value]=r.querySelector('input').value});
-    p.overrides=ov;
-  } else if($('eConf').value.trim()) p.config=$('eConf').value;
+  const now=editValues(),p=editPatch(editBase,now);
+  if(!Object.keys(p).length){setMsg($('eMsg'),'Изменений нет.','o');return}
   try{const r=await api('PATCH','/api/tunnels/'+t.id,p);
+    if(editFor===t.id)editBase=now;
     if(r.warnings&&r.warnings.length)setMsg($('eMsg'),'Сохранено.\n'+r.warnings.join('\n'),'w');else setMsg($('eMsg'),'Сохранено и применено.','o');
   }catch(e){setMsg($('eMsg'),e.message+((e.warnings||[]).length?'\n'+e.warnings.join('\n'):''),'e')}
   refresh();

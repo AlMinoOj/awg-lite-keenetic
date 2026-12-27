@@ -86,6 +86,9 @@ func (t *Tun) Write(bufs [][]byte, offset int) (int, error) {
 func (t *Tun) Ping(ctx context.Context, src, dst netip.Addr, count int, interval, timeout time.Duration) pkt.PingResult {
 	id := uint16(rand.IntN(0xffff) + 1)
 	var res pkt.PingResult
+	if src, dst = src.Unmap(), dst.Unmap(); !src.Is4() || !dst.Is4() {
+		return res
+	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for i := 0; i < count; i++ {

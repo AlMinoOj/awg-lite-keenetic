@@ -82,15 +82,46 @@ type Manager struct {
 	events    []Event
 	eventsMax int
 	jobs      map[string]*Job
-	reserved  map[string]bool // interfaces of tunnels being created
-	allocMu   sync.Mutex      // serialises reserveIface
+	reserved  map[string]bool        // interfaces of tunnels being created
+	allocMu   sync.Mutex             // serialises reserveIface
+	ops       map[string]*sync.Mutex // per tunnel, see lock
+
+	open openFunc
 
 	kn *ndm // Keenetic firmware integration
 }
 
 // New creates a manager.
 func New(ctx context.Context, st *store.Store) *Manager {
-	return &Manager{st: st, ctx: ctx, rt: map[string]*runtime{}, jobs: map[string]*Job{}, kn: newNDM(ctx)}
+	return &Manager{st: st, ctx: ctx, rt: map[string]*runtime{}, jobs: map[string]*Job{}, open: openKernel, kn: newNDM(ctx)}
+}
+
+// openFunc creates a tunnel's interface and brings its device up.
+type openFunc func(ctx context.Context, iface string, cfg *awgconf.Config, fwmark int) (*engine.Device, error)
+
+func openKernel(ctx context.Context, iface string, cfg *awgconf.Config, fwmark int) (*engine.Device, error) {
+	tdev, err := engine.CreateKernelTun(iface, mtuOf(cfg), addrsOf(cfg))
+	if err != nil {
+		return nil, err
+	}
+	return engine.Open(ctx, iface, tdev, cfg, fwmark, nil, false)
+}
+
+// lock serialises operations that start, stop or edit one tunnel. Without it
+// two overlapping starts could leave a running device nobody owns.
+func (m *Manager) lock(id string) (unlock func()) {
+	m.mu.Lock()
+	if m.ops == nil {
+		m.ops = map[string]*sync.Mutex{}
+	}
+	l := m.ops[id]
+	if l == nil {
+		l = &sync.Mutex{}
+		m.ops[id] = l
+	}
+	m.mu.Unlock()
+	l.Lock()
+	return l.Unlock
 }
 
 // Store exposes the store.
@@ -231,8 +262,15 @@ func mtuOf(cfg *awgconf.Config) int {
 	return 1280
 }
 
-// Start brings a tunnel up and starts its monitor.
+// Start brings a tunnel up and starts its monitor. If that fails, an enabled
+// tunnel is retried in the background until it starts or is stopped.
 func (m *Manager) Start(id string) error {
+	defer m.lock(id)()
+	return m.start(id, 0)
+}
+
+// start needs the tunnel's lock. attempt counts the failed tries before it.
+func (m *Manager) start(id string, attempt int) error {
 	t, ok := m.st.Tunnel(id)
 	if !ok {
 		return errors.New("туннель не найден")
@@ -246,16 +284,11 @@ func (m *Manager) Start(id string) error {
 	if err := m.ndmPrepare(t, cfg, true); err != nil {
 		m.logf(t.Name, "warn", "Keenetic: %v", err)
 	}
-	tdev, err := engine.CreateKernelTun(t.Iface, mtuOf(cfg), addrsOf(cfg))
-	if err != nil {
-		m.setErr(id, err)
-		return err
-	}
 	ctx, cancel := context.WithCancel(m.ctx)
-	dev, err := engine.Open(ctx, t.Iface, tdev, cfg, set.Fwmark, nil, false)
+	dev, err := m.open(ctx, t.Iface, cfg, set.Fwmark)
 	if err != nil {
 		cancel()
-		m.setErr(id, err)
+		m.startFailed(t, err, attempt)
 		return err
 	}
 	r := &runtime{dev: dev, cancel: cancel, healCtx: ctx, started: time.Now(), status: "up"}
@@ -274,10 +307,38 @@ func endpointOf(cfg *awgconf.Config) string {
 	return ""
 }
 
-func (m *Manager) setErr(id string, err error) {
+// startRetry are the pauses between start attempts; the last one repeats.
+var startRetry = []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute}
+
+// startFailed records a start error and schedules the next attempt: at boot
+// the endpoint's name often cannot be resolved until the WAN is up. Needs the
+// tunnel's lock; stop cancels the pending attempt.
+func (m *Manager) startFailed(t *store.Tunnel, err error, attempt int) {
+	ctx, cancel := context.WithCancel(m.ctx)
+	r := &runtime{status: "error", err: err.Error(), cancel: cancel}
+	if t.Enabled {
+		r.err += " (запуск повторится автоматически)"
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.rt[id] = &runtime{status: "error", err: err.Error()}
+	m.rt[t.ID] = r
+	m.mu.Unlock()
+	if !t.Enabled {
+		cancel()
+		return
+	}
+	pause := startRetry[min(attempt, len(startRetry)-1)]
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(pause):
+		}
+		defer m.lock(t.ID)()
+		if ctx.Err() != nil { // stopped or started by someone else meanwhile
+			return
+		}
+		_ = m.start(t.ID, attempt+1)
+	}()
 }
 
 func (m *Manager) stop(id string) {
@@ -296,13 +357,9 @@ func (m *Manager) stop(id string) {
 	}
 }
 
-// Stop brings a tunnel down.
-func (m *Manager) Stop(id string) {
-	m.stop(id)
-}
-
 // SetEnabled persists enabled and starts/stops the tunnel.
 func (m *Manager) SetEnabled(id string, on bool) error {
+	defer m.lock(id)()
 	t, ok := m.st.Tunnel(id)
 	if !ok {
 		return errors.New("туннель не найден")
@@ -312,9 +369,9 @@ func (m *Manager) SetEnabled(id string, on bool) error {
 		return err
 	}
 	if on {
-		return m.Start(id)
+		return m.start(id, 0)
 	}
-	m.Stop(id)
+	m.stop(id)
 	m.ndmSetUp(t, false)
 	m.logf(t.Name, "info", "туннель остановлен")
 	return nil
@@ -322,22 +379,20 @@ func (m *Manager) SetEnabled(id string, on bool) error {
 
 // Delete removes a tunnel.
 func (m *Manager) Delete(id string) error {
+	defer m.lock(id)()
 	t, ok := m.st.Tunnel(id)
 	if !ok {
 		return errors.New("туннель не найден")
 	}
-	m.Stop(id)
-	m.mu.Lock()
-	delete(m.rt, id)
-	m.mu.Unlock()
+	m.stop(id)
 	m.ndmRemove(t)
 	m.logf(t.Name, "info", "туннель удалён")
 	return m.st.DeleteTunnel(id)
 }
 
-// Reapply pushes the stored config to a running device without recreating the
-// interface (used after edits).
-func (m *Manager) Reapply(id string) error {
+// reapply pushes the stored config to a running device without recreating the
+// interface (used after edits). Needs the tunnel's lock.
+func (m *Manager) reapply(id string) error {
 	t, ok := m.st.Tunnel(id)
 	if !ok {
 		return errors.New("туннель не найден")
@@ -347,7 +402,7 @@ func (m *Manager) Reapply(id string) error {
 	m.mu.Unlock()
 	if r == nil || r.dev == nil {
 		if t.Enabled {
-			return m.Start(id)
+			return m.start(id, 0)
 		}
 		return nil
 	}

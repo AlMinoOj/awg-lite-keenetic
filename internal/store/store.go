@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -101,6 +102,15 @@ func Defaults() Settings {
 	}
 }
 
+// CheckProbeTarget reports whether s can be pinged: probes are IPv4 only, so
+// it must be an IPv4 address or a domain.
+func CheckProbeTarget(s string) error {
+	if strings.ContainsAny(s, ":/ \t") {
+		return errors.New("цель ping: укажите IPv4-адрес или домен, без порта (IPv6 не поддерживается)")
+	}
+	return nil
+}
+
 // Normalize fills zero values with defaults.
 func (s *Settings) Normalize() {
 	d := Defaults()
@@ -128,7 +138,7 @@ func (s *Settings) Normalize() {
 	if s.CooldownSec < 0 {
 		s.CooldownSec = d.CooldownSec
 	}
-	if s.ProbeTarget == "" {
+	if s.ProbeTarget == "" || CheckProbeTarget(s.ProbeTarget) != nil {
 		s.ProbeTarget = d.ProbeTarget
 	}
 	if s.ProbeCount <= 0 {
@@ -342,8 +352,33 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := writeSynced(tmp, data); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	// make the rename itself durable; not every filesystem supports this
+	if d, err := os.Open(filepath.Dir(s.path)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+// writeSynced writes a file and waits until it is on disk, so that a power cut
+// right after the rename cannot leave an empty state file.
+func writeSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	return err
 }

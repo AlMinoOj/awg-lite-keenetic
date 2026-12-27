@@ -1,12 +1,15 @@
 package manager
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 
 	"awg-lite/internal/awgconf"
+	"awg-lite/internal/engine"
 	"awg-lite/internal/keenetic"
 	"awg-lite/internal/store"
 	"awg-lite/internal/warp"
@@ -28,12 +31,14 @@ type TunnelPatch struct {
 
 // Update applies a patch and hot-reapplies the tunnel.
 func (m *Manager) Update(id string, p TunnelPatch) ([]string, error) {
+	defer m.lock(id)()
 	t, ok := m.st.Tunnel(id)
 	if !ok {
 		return nil, errors.New("туннель не найден")
 	}
 	var warns []string
 	needApply := false
+	newEndpoint := false
 	ndmSync := false
 	if p.Name != nil && strings.TrimSpace(*p.Name) != "" && strings.TrimSpace(*p.Name) != t.Name {
 		t.Name = strings.TrimSpace(*p.Name)
@@ -74,7 +79,7 @@ func (m *Manager) Update(id string, p TunnelPatch) ([]string, error) {
 			return warns, err
 		}
 		t.Config = cfg
-		needApply = true
+		needApply, newEndpoint = true, true
 	}
 	if t.Kind == "warp" && t.Warp != nil {
 		if t.Warp.Profile == "imported" && (p.Profile != nil && *p.Profile != t.Warp.Profile || p.MaskMode != nil && *p.MaskMode != t.Warp.MaskMode) {
@@ -105,9 +110,11 @@ func (m *Manager) Update(id string, p TunnelPatch) ([]string, error) {
 			t.Warp.Params = warp.ApplyMaskMode(t.Warp.Params, mm)
 			needApply = true
 		}
-		if p.Endpoint != nil && *p.Endpoint != "" && *p.Endpoint != t.Warp.Endpoint {
-			t.Warp.Endpoint = strings.TrimSpace(*p.Endpoint)
-			needApply = true
+		if p.Endpoint != nil {
+			if ep := strings.TrimSpace(*p.Endpoint); ep != "" && ep != t.Warp.Endpoint {
+				t.Warp.Endpoint = ep
+				needApply, newEndpoint = true, true
+			}
 		}
 		if p.Overrides != nil {
 			ov := map[string]string{}
@@ -140,20 +147,28 @@ func (m *Manager) Update(id string, p TunnelPatch) ([]string, error) {
 				sort.Strings(server)
 				warns = append(warns, "WARP не поддерживает серверные параметры, они будут проигнорированы: "+strings.Join(server, ", "))
 			}
-			t.Warp.Overrides = ov
-			needApply = true
+			if !maps.Equal(ov, t.Warp.Overrides) {
+				t.Warp.Overrides = ov
+				needApply = true
+			}
 		}
 	}
 	if needApply {
-		if _, err := EffectiveConfig(t); err != nil {
+		cfg, err := EffectiveConfig(t)
+		if err != nil {
 			return warns, err
+		}
+		if newEndpoint {
+			if err := checkEndpoints(m.ctx, cfg); err != nil {
+				return warns, err
+			}
 		}
 	}
 	if err := m.st.PutTunnel(t); err != nil {
 		return warns, err
 	}
 	if needApply {
-		if err := m.Reapply(id); err != nil {
+		if err := m.reapply(id); err != nil {
 			return warns, err
 		}
 		m.logf(t.Name, "info", "настройки применены")
@@ -172,10 +187,30 @@ func (m *Manager) Update(id string, p TunnelPatch) ([]string, error) {
 	return warns, nil
 }
 
+// checkEndpoints makes sure every peer endpoint is usable before it is saved.
+func checkEndpoints(ctx context.Context, cfg *awgconf.Config) error {
+	for _, p := range cfg.Peers {
+		if p.Endpoint == "" {
+			continue
+		}
+		if _, err := engine.ResolveEndpoint(ctx, p.Endpoint); err != nil {
+			return fmt.Errorf("эндпоинт %s не подходит, изменения не сохранены: %w", p.Endpoint, err)
+		}
+	}
+	return nil
+}
+
 // Restart recreates the interface (needed for MTU changes).
 func (m *Manager) Restart(id string) error {
-	m.Stop(id)
-	return m.Start(id)
+	defer m.lock(id)()
+	t, ok := m.st.Tunnel(id)
+	if !ok {
+		return errors.New("туннель не найден")
+	}
+	if !t.Enabled {
+		return errors.New("туннель выключен, сначала включите его")
+	}
+	return m.start(id, 0)
 }
 
 func keeneticRec(t *store.Tunnel) string { return keenetic.RecOf(t.Iface) }

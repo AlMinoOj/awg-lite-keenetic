@@ -93,6 +93,9 @@ func prefixMask(bits int) [4]byte {
 // so they leave through the tunnel regardless of the routing table.
 func PingVia(ctx context.Context, ifname string, src, dst netip.Addr, count int, interval, timeout time.Duration) (pkt.PingResult, error) {
 	var res pkt.PingResult
+	if dst = dst.Unmap(); !dst.Is4() {
+		return res, fmt.Errorf("ping %s: нужен IPv4-адрес", dst)
+	}
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.IPPROTO_ICMP)
 	if err != nil {
 		return res, fmt.Errorf("raw socket: %w", err)

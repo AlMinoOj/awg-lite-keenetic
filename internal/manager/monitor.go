@@ -226,12 +226,12 @@ func (m *Manager) heal(ctx context.Context, id, reason string) {
 		return
 	}
 	if got && m.verifyTraffic(ctx, id) {
-		m.logf(t.Name, "info", "восстановлено сменой локального порта (%d)", n)
+		m.logf(t.Name, "info", "восстановлено, помогло: %s", portNote(n))
 		ok = true
 		return
 	}
 	if t.Kind != "warp" {
-		m.logf(t.Name, "warn", "смена локального порта не помогла")
+		m.logf(t.Name, "warn", "не помогло: %s", portNote(n))
 		return
 	}
 	ok = m.healWarp(ctx, id)
@@ -264,7 +264,8 @@ func ports(set store.Settings) []int {
 
 // candidates builds a candidate list: known good endpoints first, then random.
 // A generated QUIC I1 is rebuilt per candidate with a random SNI, so one
-// scan tries many disguises; a user-set i1 (ovI1) is never replaced.
+// scan tries many disguises; a user-set i1 (ovI1) and the I1 of an imported
+// config are never replaced.
 func candidates(good []string, exclude string, perPool int, ports []int, profile string, params map[string]string, keepalive string, ovI1 bool) []warp.Candidate {
 	seen := map[string]bool{exclude: true}
 	var out []warp.Candidate
@@ -275,7 +276,7 @@ func candidates(good []string, exclude string, perPool int, ports []int, profile
 		seen[ep] = true
 		p := params
 		if len(out) > 0 {
-			p = warp.WithFreshMask(params, ovI1)
+			p = warp.WithFreshMask(params, ovI1 || profile == "imported")
 		}
 		out = append(out, warp.Candidate{Endpoint: ep, Profile: profile, Params: p, Keepalive: keepalive, Mask: warp.MaskLabel(p["i1"])})
 	}
@@ -399,7 +400,7 @@ func (m *Manager) healWarp(ctx context.Context, id string) bool {
 			return false
 		}
 		if len(r) > 0 && r[0].OK {
-			return m.applyWarp(id, nil, w.Profile, nil, "", r, "новый эндпоинт")
+			return m.applyWarp(ctx, id, nil, w.Profile, nil, "", r, "новый эндпоинт")
 		}
 		res = append(res, r...)
 	}
@@ -420,7 +421,7 @@ func (m *Manager) healWarp(ctx context.Context, id string) bool {
 				return false
 			}
 			if len(r2) > 0 && r2[0].OK {
-				return m.applyWarp(id, nil, pn, pp, p.Keepalive, r2, "смена профиля на "+pn)
+				return m.applyWarp(ctx, id, nil, pn, pp, p.Keepalive, r2, "смена профиля на "+pn)
 			}
 		}
 	}
@@ -458,18 +459,46 @@ func (m *Manager) healWarp(ctx context.Context, id string) bool {
 			return false
 		}
 		if len(r3) > 0 && r3[0].OK {
-			return m.applyWarp(id, acc, prof, base, kaBase, r3, "новый аккаунт WARP")
+			return m.applyWarp(ctx, id, acc, prof, base, kaBase, r3, "новый аккаунт WARP")
 		}
 	}
 	m.logf(t.Name, "error", "самолечение не удалось: ни один вариант не работает")
 	return false
 }
 
-// applyWarp stores the winning candidate and hot-applies it.
-func (m *Manager) applyWarp(id string, acc *warp.Account, profile string, params map[string]string, keepalive string, res []warp.Result, why string) bool {
+// applyWarp stores the winning candidate, hot-applies it and waits for its
+// handshake.
+func (m *Manager) applyWarp(ctx context.Context, id string, acc *warp.Account, profile string, params map[string]string, keepalive string, res []warp.Result, why string) bool {
+	since := time.Now()
+	dev := m.storeWarp(ctx, id, acc, profile, params, keepalive, res, why)
+	t, ok := m.st.Tunnel(id)
+	if dev == nil || !ok {
+		return false
+	}
+	if waitFreshHandshake(ctx, dev, since, portWait) {
+		return true
+	}
+	n, got := m.tryPorts(ctx, id, portTries, func(i int) {
+		m.setStage(id, fmt.Sprintf("новый эндпоинт, смена локального порта: %d/%d", i, portTries))
+	})
+	if got {
+		m.logf(t.Name, "info", "рукопожатие с новым эндпоинтом после смены локального порта (%d)", n)
+		return true
+	}
+	m.logf(t.Name, "warn", "новый эндпоинт не отвечает и после %d смен локального порта", n)
+	return false
+}
+
+// storeWarp saves the winning candidate and applies it to the running device,
+// which it returns; nil if the tunnel was stopped meanwhile or applying failed.
+func (m *Manager) storeWarp(ctx context.Context, id string, acc *warp.Account, profile string, params map[string]string, keepalive string, res []warp.Result, why string) *engine.Device {
+	defer m.lock(id)()
+	if ctx.Err() != nil {
+		return nil
+	}
 	t, ok := m.st.Tunnel(id)
 	if !ok {
-		return false
+		return nil
 	}
 	best := res[0]
 	w := t.Warp
@@ -481,39 +510,26 @@ func (m *Manager) applyWarp(id string, acc *warp.Account, profile string, params
 		w.Params = params
 		w.Keepalive = keepalive
 	}
-	if _, ov := w.Overrides["i1"]; !ov && best.Mask != "" {
+	if _, ov := w.Overrides["i1"]; !ov && best.Mask != "" && w.Profile != "imported" {
 		w.Params = withMask(w.Params, best.Params)
 	}
 	w.Endpoint = best.Endpoint
 	w.GoodEndpoints = goodList(res, w.GoodEndpoints)
 	if err := m.st.PutTunnel(t); err != nil {
 		m.logf(t.Name, "error", "сохранение: %v", err)
-		return false
+		return nil
 	}
-	since := time.Now()
-	if err := m.Reapply(id); err != nil {
+	if err := m.reapply(id); err != nil {
 		m.logf(t.Name, "error", "применение: %v", err)
-		return false
+		return nil
 	}
 	m.logf(t.Name, "info", "%s: %s (профиль %s%s, RTT %.0f мс, потери %.0f%%)", why, best.Endpoint, w.Profile, maskNote(best.Mask), best.RTT, best.Loss*100)
 	m.mu.Lock()
-	r := m.rt[id]
-	m.mu.Unlock()
-	if r == nil || r.dev == nil {
-		return false
+	defer m.mu.Unlock()
+	if r := m.rt[id]; r != nil {
+		return r.dev
 	}
-	if waitFreshHandshake(m.ctx, r.dev, since, portWait) {
-		return true
-	}
-	n, got := m.tryPorts(m.ctx, id, portTries, func(i int) {
-		m.setStage(id, fmt.Sprintf("новый эндпоинт, смена локального порта: %d/%d", i, portTries))
-	})
-	if got {
-		m.logf(t.Name, "info", "рукопожатие с новым эндпоинтом после смены локального порта (%d)", n)
-		return true
-	}
-	m.logf(t.Name, "warn", "новый эндпоинт не отвечает и после %d смен локального порта", n)
-	return false
+	return nil
 }
 
 // verifyTraffic pings through the tunnel once and checks loss/RTT limits.

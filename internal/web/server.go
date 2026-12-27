@@ -216,6 +216,11 @@ func (s *srv) settings(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, nil)
 		return
 	}
+	ns.ProbeTarget = strings.TrimSpace(ns.ProbeTarget)
+	if err := store.CheckProbeTarget(ns.ProbeTarget); err != nil {
+		fail(w, err, nil)
+		return
+	}
 	ns.Normalize()
 	old := s.m.Store().Settings()
 	if err := s.m.Store().Update(func(st *store.State) error { st.Settings = ns; return nil }); err != nil {
