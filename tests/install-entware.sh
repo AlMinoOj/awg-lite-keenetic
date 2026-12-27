@@ -26,6 +26,19 @@ echo 'root:x:0:0:root:/root:/bin/sh' > "$R/etc/passwd"
 ln -sf /opt/bin/busybox "$R/bin/sh"
 
 router() { chroot "$R" /opt/bin/busybox env -i HOME=/root PATH=/opt/bin:/opt/sbin:/opt/usr/bin sh -c "$1"; }
+# readme runs a "curl … | sh" command. GitHub answers 503 now and then; sh then
+# gets an empty script and nothing happens, so only that case is tried again.
+readme() {
+	local st
+	for _ in 1 2 3 4; do
+		st=0
+		router "$1" > /tmp/readme.log 2>&1 || st=$?
+		cat /tmp/readme.log
+		if grep -q '^awg-lite: ' /tmp/readme.log || ! grep -q '^curl: ' /tmp/readme.log; then return $st; fi
+		sleep 10
+	done
+	return 1
+}
 ui() { curl -fsS -o /dev/null --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:2223/; echo "ui ok"; }
 fail() { echo "FAIL: $*"; router 'tail -30 /opt/var/log/awg-lite.*' || true; exit 1; }
 INIT=/opt/etc/init.d/S99awg-lite
@@ -35,7 +48,7 @@ router 'command -v curl' && fail "curl is expected to be missing"
 echo "== prerequisites: $PRE"
 router "$PRE" || fail prerequisites
 echo "== install: $CMD"
-router "$CMD" || fail install
+readme "$CMD" || fail install
 router "$INIT status" || fail status
 ui || fail ui
 router '/opt/bin/awg-lite -version'
@@ -51,11 +64,11 @@ ui || fail "ui after reboot"
 
 echo "== update keeps the data"
 router 'cp /opt/etc/awg-lite/state.json /tmp/before'
-router "$CMD" || fail update
+readme "$CMD" || fail update
 ui || fail "ui after update"
 router 'cmp /tmp/before /opt/etc/awg-lite/state.json' || fail "state changed"
 
 echo "== uninstall"
-router "$OFF" || fail uninstall
+readme "$OFF" || fail uninstall
 [ ! -e /tmp/opt/bin/awg-lite ] && [ ! -e "/tmp$INIT" ] && [ -f /tmp/opt/etc/awg-lite/state.json ] || fail "leftovers"
 echo "PASS $ARCH"
