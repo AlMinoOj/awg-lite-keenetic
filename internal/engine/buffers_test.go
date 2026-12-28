@@ -270,7 +270,8 @@ func TestDownloadOverloadLeavesUpload(t *testing.T) {
 		if n := inUse(router); n > maxBuffers {
 			t.Fatalf("%d buffers in use", n)
 		}
-		if far.got.Load()-up0 < 50 || near.got.Load()-down0 < 50 {
+		// how many depends on the machine; the fault this guards against gave 0
+		if far.got.Load()-up0 < 5 || near.got.Load()-down0 < 5 {
 			t.Fatalf("in half a second %d packets went up and %d down", far.got.Load()-up0, near.got.Load()-down0)
 		}
 	}
